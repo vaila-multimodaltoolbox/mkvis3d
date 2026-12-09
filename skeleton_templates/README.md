@@ -29,6 +29,8 @@ vailá tests, markerless 2D/3D tracking pipelines, and DLT reconstructions:
 | mediapipe_holistic75.json | mediapipe_holistic_75 | 75 | 76 | MediaPipe Holistic (Body 33 + Hands 42) |
 | coco_wholebody133.json | coco_wholebody_133 | 133 | 71 | COCO WholeBody / Sapiens-133 |
 | sapiens2_goliath308.json | sapiens2_goliath_308 | 308 | 71 | Sapiens2 Sociopticon / Goliath (308 points) |
+| opensim_twin_opencap43.json | opensim_twin_opencap43 | 166 | 122 | vailá SAM4Dcap Twin -> OpenSim (OpenCap 43 markers + 20 segments + LCS) |
+| opensim_twin_mhr70_native.json | opensim_twin_mhr70_native | 190 | 99 | vailá SAM4Dcap Twin -> OpenSim (MHR70/OpenPose markers + 20 segments + LCS) |
 
 ## Compatibility Fixtures & Aliases
 
