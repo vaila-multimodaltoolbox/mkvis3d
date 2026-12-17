@@ -162,7 +162,7 @@ for (const [width, height] of [[1440, 1050], [1024, 768]]) {
           const panes = Array.from(document.querySelectorAll('#windows-container > .window-pane')).filter(e => !e.hidden);
           return panes.map(pane => {
             const r = pane.getBoundingClientRect();
-            const c = pane.querySelector('canvas');
+            const c = pane.querySelector('canvas:not([hidden])');
             return {id:pane.id, inside:r.right <= workspace.right + 1 && r.bottom <= workspace.bottom + 1,
               width:r.width, height:r.height, canvasHeight:c?.clientHeight ?? 100,
               headerFits:pane.querySelector('.pane-header').scrollWidth <= r.width + 1};
@@ -548,7 +548,7 @@ if(process.argv[3]){
  }).then(async r => r.ok ? (await r.arrayBuffer()).byteLength : 0)`);
  assert.ok(editedC3DBytes > 512);
   const projectRoundTrip = await evaluate(`(async () => {
-    document.getElementById("plot1-mode").value = "active-speed";
+    document.getElementById("plot1-mode").value = "active-vel-3d";
     document.getElementById("plot2-mode").value = "distance";
     setSidebarVisible(false);
     setSkeletonColor("#f97316", "Orange");
@@ -590,7 +590,7 @@ if(process.argv[3]){
     markers: 71,
     orientations: 1,
     filtered: false,
-    plot1: "active-speed",
+    plot1: "active-vel-3d",
     plot2: "distance",
     sidebarHidden: true,
     skeletonColor: "#f97316",
@@ -665,7 +665,10 @@ if(process.argv[3]){
   await evaluate('frame = 40; draw()');
   assert.equal(await evaluate('layerFrame(layers[1])'), 20);
   assert.equal(await evaluate('layerFrame(layers[2])'), 0);
+  // Past the overlay's last frame it is hidden (-1), not frozen on its last pose.
   await evaluate('frame = 600; draw()');
+  assert.equal(await evaluate('layerFrame(layers[1])'), -1);
+  await evaluate('frame = 198; draw()');
   assert.equal(await evaluate('layerFrame(layers[1])'), 99);
   // pickMarkerAtScreen prefers overlay hits; activating selects that layer's marker.
   await evaluate(`(() => {

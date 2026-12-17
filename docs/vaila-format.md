@@ -53,6 +53,10 @@ Reproducible editing and visualization state, including:
 - filter, smoothing, interpolation and outlier-processing configuration;
 - active skeleton, frame, marker selections, camera, theme and display state;
 - edited FPS and playback controls;
+- optional `derivativeMethod`: `"central"` or `"spline"`, the method of the
+  velocity/acceleration plots (`plot1Mode`/`plot2Mode` name the mode, for
+  example `active-vel-xy`, `active-acc-3d`; the old `active-speed` is read as
+  `active-vel-3d`);
 - optional `markerSizeOverrides`: map of marker label → pixel size for
   per-point sizing (global `markerSize` remains the default);
 - optional `skeletonByGroup`: map of person/object group key (or `_all_`) to
@@ -62,7 +66,36 @@ Reproducible editing and visualization state, including:
   `name`, `template` (skeleton id), `custom_template` (custom skeleton JSON or
   `null`), `visible`, `color` and `data` (a trial payload with the same shape
   as `trial.json`). Readers that do not know `layers` open the active trial
-  only.
+  only. Optional time-sync fields (missing = `0` / `null`):
+  - `offsetFrames`: sync offset in that layer's own frames (may be
+    fractional). On the shared timeline `T` (seconds) a layer at rate `r`
+    shows frame `round(T * r + offsetFrames)`; positive shows later frames;
+  - `trimIn`, `trimOut`: inclusive 0-based frame window; outside it the
+    layer is hidden (`null` = file start / end). Non-destructive: `data`
+    always holds every frame.
+- optional `activeLayerSync`: `{ offsetFrames, trimIn, trimOut }` of the
+  active trial when layers are open. Its `trimIn`/`trimOut` limit playback,
+  and its offset moves the reference of the shared timeline
+  (`T = (frame - offsetFrames) / rate_hz`).
+- optional `referenceVideo`: reference videos are *not*
+  embedded; the archive records where they are, and the GUI re-attaches the
+  files that still exist on reopen (`POST /api/register_videos`):
+  - `sources`: list of `{ name, path, fps }` — `path` is the absolute host
+    path of the browser-playable file (for example a `*_compress.mp4`), `fps`
+    the ffprobe average frame rate or `null`;
+  - `activeIndex`: index into `sources` of video A (the clock that drives
+    mocap playback together with `videoFrameOffset`, in mocap frames);
+  - `superposition`: `{ enabled, bIndex, opacity, blend, wipe, bOffsetFrames,
+    scale, rotDeg, tx, ty, flip, showB }`. B is first contain-fitted and
+    centred in A, then scaled by `scale`, rotated `rotDeg` degrees clockwise
+    (image axes), mirrored horizontally when `flip`, and shifted by
+    (`tx`, `ty`) A pixels. `blend` is `normal`, `difference`, `screen` or
+    `wipe`. B's time is A's time + `bOffsetFrames` / B fps;
+  - `dlt`: `null` or `{ name, frames, params, kind, units, showMarkers,
+    showBones, showLabels }`, a DLT calibration of camera A: `params` holds
+    one row of 11 (`kind` 3, DLT3D) or 8 (`kind` 2, DLT2D) parameters per
+    entry of `frames` (video frame where the row starts). `units` scales the
+    file coordinates (metres) into the calibration's units (1, 100 or 1000).
 
 The archive stores both raw and resulting trajectories so reopening does not
 apply a filter or coordinate transform twice.

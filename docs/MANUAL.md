@@ -542,14 +542,25 @@ When changing reference systems or applying filters, GPU buffers can occasionall
 - Synchronizes with `window.devicePixelRatio`.
 - Resets viewport bounds and refits camera view without requiring window reloads.
 
+### 8.2.1 Velocity and Acceleration Plots
+Plot 1 and Plot 2 draw the **active marker's** derivatives, in SI units (the trial is in metres):
+- **Velocity (m/s)** and **Acceleration (m/s²)**, each as **X, Y, Z components** (the `X`/`Y`/`Z` chips choose the curves), as the **3D** magnitude, and as **2D** magnitudes in the **XY, XZ and YZ planes** (e.g. $\sqrt{v_x^2+v_y^2}$). Planes use the trial's current axes, so after an LCS change they follow the new axes.
+- **Central diff** (default): $v_i=(p_{i+1}-p_{i-1})/2\Delta t$ (one-sided at the two ends) and $a_i=(p_{i+1}-2p_i+p_{i-1})/\Delta t^2$. No smoothing, so acceleration is noisy unless the data was filtered first. **Spline (GCV)** differentiates a smoothing spline analytically (local server only).
+- A frame without the marker, or next to one, has no value: gaps are never bridged.
+- **CSV** exports exactly the plotted curves. **📊 Derivs CSV** exports position, velocity and acceleration of the active marker: components, 3D and the three planes (`x … ayz`), using the selected method.
+- The mode and method are saved in `.vaila` (`derivativeMethod`). The old *3D Velocity / Speed* mode now maps to *Velocity 3D*, which uses central differences (the old one was a backward difference, one frame late).
+
 ### 8.3 Mosaic Layouts, Splitters & Multi-Monitor Popouts
 - **Interactive Splitters:** Drag the horizontal or vertical splitter to reallocate space between 3D viewport and graphs. Double-click to reset.
 - **Subwindow Popout (`⧉`):** Click the popout button on 3D Viewport, Plot 1, Plot 2, or Video to detach it into an independent browser window for multi-monitor setups.
 - **Redock All Windows (`↙`):** Returns all floating and popped-out subwindows to the main mosaic layout.
 
 ### 8.4 Synchronized Reference Video
-- Sync high-speed reference camera videos (MP4, WebM) frame-for-frame with 3D kinematic trajectories.
-- Set frame offsets and playback rates to match optical motion capture sampling rates.
+- Sync high-speed reference camera videos (MP4, WebM, MOV, MKV, AVI) frame-for-frame with 3D kinematic trajectories. Non-browser codecs and containers are converted once with ffmpeg to `*_compress.mp4` beside the original.
+- Set frame offsets (in mocap frames) and playback rates to match optical motion capture sampling rates.
+- **Superposition (◐ A+B):** draw a second video B over video A, which may be the same file. Adjust opacity; blend with *Normal*, *Difference* (identical pixels turn black, so timing and technique differences stand out), *Screen*, or *Wipe* (a movable line). **B sync** shifts B in its own frames, so videos with different frame rates line up on one event. Move (drag, `Shift`+drag rotate, wheel scale), align with two landmarks clicked on A then on B, mirror, swap A and B, and hide B with `X`. **PNG** saves the composite; **⬇ MP4** renders the whole superposition frame-exactly to `*_superposed.mp4`, which then opens as a single video. The state is saved in the `.vaila` project.
+- **DLT3D projection (⌖ DLT3D):** load a vailá `.dlt3d` calibration of camera A (11 parameters, one row or one per video frame) to draw the current frame's markers, skeleton and labels over the video, with the units selector (m, cm, mm). Coordinates are the file's, before any lab reference-system change or filter. A `.dlt2d` maps only the floor plane (Z = 0).
+- Limits: the MP4 export does not include the DLT overlay (the PNG does); the pop-out window shows video A only.
 
 ### 8.5 Custom Marker Appearance (viewc3d Parity)
 - **Marker Sizes:** Fine-tune from $1.0\ \text{px}$ to $15.0\ \text{px}$ using slider or `+` / `-` shortcuts.
@@ -577,6 +588,15 @@ To keep the primary `File ▾` menu compact, built-in demonstration trials expan
 
 ### 9.3.1 Open Multiple Motion Files
 `File ▾` ➔ `Open File...` (Ctrl+O) and the sidebar file picker accept multiple `.c3d` / `.csv` / `.3d` selections. The first file replaces the active trial; additional files are added as synchronized layers (same behaviour as `Add File(s) as Layers...` for the extras). Complete `.vaila` projects open alone and cannot be mixed with other files in one selection.
+
+### 9.3.2 Synchronize Layers (offset, In/Out, resampling)
+Each layer row in the sidebar **Layers** panel has its own time controls, so C3D and CSV trials recorded with different starts, lengths or frame rates can be compared on one timeline:
+- **sync** (`-10` `-1` field `+1` `+10`): shifts that layer in **its own frames**, like video B sync; positive shows later frames. Layers at different rates are matched by time: at shared time $T$ a layer at rate $r$ with offset $o$ shows frame $\mathrm{round}(T\,r + o)$. The active trial's own offset moves the reference instead.
+- **In / Out** (`⇤` / `⇥` take the frame shown now): a non-destructive window. An overlay is hidden outside it; the active trial's In/Out limits playback (with loop, playback cycles between them). The data is never cut.
+- **⇤ Align starts**: shifts every other layer so its In frame (or first frame) starts together with the active trial's In frame.
+- **⇄ fps**: resamples an overlay layer to the active trial's frame rate on the local server (linear or cubic; optional anti-alias Butterworth low-pass at $0.9\times$ the new Nyquist frequency when downsampling). Gaps stay gaps: samples are never interpolated across missing data. Only markers are resampled (analog channels and force plates are dropped from the resampled layer). The result is renamed `<stem>_<rate>hz.<ext>`; make it the active layer to export it with the usual File exports.
+- The live readout shows the frame each layer is showing (`hidden` outside its window). Switching the active layer keeps the same instant, and the reference video keeps its time.
+- Offsets and In/Out are saved in `.vaila` projects.
 
 ### 9.4 Blender 3D Python Integration
 From `File ▾` ➔ `Export Blender Python Script (.py)...`:
@@ -686,5 +706,6 @@ uv run mkvis3d.py dynamics trial.json --output results.csv
 | **`Alt + L`** | Open Reference System & Origin (LCS) Modal |
 | **`Alt + F`** | Open Signal Filtering & Gap Fill Modal |
 | **`Alt + T`** | Toggle Light / Dark theme mode |
+| **`X`** | Show / hide video B in superposition (◐ A+B) |
 | **`F1` / `?`** | **Open User Manual & Biomechanics Guide** |
 | **`Esc`** | Close any open modal dialog window |

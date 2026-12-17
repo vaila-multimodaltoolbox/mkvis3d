@@ -60,6 +60,16 @@ let activeVideoIndex = -1;
 let refVideoFile = null;
 let refVideoInfo = null;
 let videoFrameOffset = 0;
+// Superposition (A + B) and DLT3D projection state — see "Video superposition" below.
+let videoSuper = defaultVideoSuper();
+let superMode = null; // null | { kind: "adjust" } | { kind: "align", stage, a: [], b: [] }
+let superDrag = null;
+let superBToken = 0;
+let pendingSuperMatrix = null;
+let videoSwitchToken = 0;
+let videoOverlayDirty = false;
+let videoOverlayHotUntil = 0;
+let dltProj = null;
 
 // Reference System (LCS) and Signal Conditioning State
 let rawLoadedXYZ = null;
@@ -1517,6 +1527,7 @@ function draw() {
   const totalTime = ((trial.xyz.length - 1) / trial.rate_hz).toFixed(3);
   $("frame").textContent = `${frame + 1} / ${trial.xyz.length} · ${curTime} s / ${totalTime} s`;
   $("timeline").value = String(frame);
+  if (layers.length) updateLayerFrameReadouts();
   if ($("clean-curr-frame-label")) {
     $("clean-curr-frame-label").textContent = `f=${frame}`;
   }
@@ -1647,7 +1658,13 @@ function updatePlotHeaderUI(plotNum, mode) {
   const revertBtn = $(`btn-revert-plot${plotNum}`);
 
   const isActiveMarkerMode = mode && mode.startsWith("active-");
-  const isXyzMode = mode === "active-xyz";
+  const derivMode = parseDerivMode(mode);
+  const isXyzMode = mode === "active-xyz" || (derivMode !== null && derivMode.part === "xyz");
+  const methodSel = $(`${prefix}-deriv-method`);
+  if (methodSel) methodSel.style.display = derivMode ? "" : "none";
+  const derivBtn = $(`btn-export-${prefix}-derivs`);
+  if (derivBtn) derivBtn.style.display = derivMode ? "" : "none";
+  if (derivMode) syncDerivMethodUI();
 
   // Curve chips (X, Y, Z)
   if (toggleGroup) {
@@ -1718,7 +1735,198 @@ function drawPlots() {
   drawPlot2();
 }
 
+// ── Marker derivatives (velocity / acceleration) ───────────────────────────
+// Modes: active-(vel|acc)-(xyz|3d|xy|xz|yz). "central" (default) mirrors
+// biomech_math/derivatives.py: v = (p[i+1]-p[i-1])/2dt, a = second difference, NaN at
+// or next to a gap. "spline" asks the server (GCV smoothing spline, analytic derivatives).
+const DERIV_MODE_RE = /^active-(vel|acc)-(xyz|3d|xy|xz|yz)$/;
+const DERIV_KEYS = ["x", "y", "z", "vx", "vy", "vz", "v3d", "vxy", "vxz", "vyz", "ax", "ay", "az", "a3d", "axy", "axz", "ayz"];
+let derivMethod = "central";
+const derivCache = new Map();
+
+function parseDerivMode(mode) {
+  const m = DERIV_MODE_RE.exec(mode || "");
+  return m ? { kind: m[1], part: m[2] } : null;
+}
+
+function centralDerivColumns(pts, rate) {
+  const n = pts.length, dt = 1 / rate;
+  const ok = pts.map(p => valid(p));
+  const cols = {};
+  for (const k of DERIV_KEYS) cols[k] = new Array(n).fill(NaN);
+  const axes = ["x", "y", "z"];
+  for (let i = 0; i < n; i++) {
+    if (!ok[i]) continue;
+    axes.forEach((a, j) => { cols[a][i] = pts[i][j]; });
+    if (i > 0 && i < n - 1 && ok[i - 1] && ok[i + 1]) {
+      axes.forEach((a, j) => {
+        cols[`v${a}`][i] = (pts[i + 1][j] - pts[i - 1][j]) / (2 * dt);
+        cols[`a${a}`][i] = (pts[i + 1][j] - 2 * pts[i][j] + pts[i - 1][j]) / (dt * dt);
+      });
+    } else if (i === 0 && n > 1 && ok[1]) {
+      axes.forEach((a, j) => { cols[`v${a}`][i] = (pts[1][j] - pts[0][j]) / dt; });
+    } else if (i === n - 1 && n > 1 && ok[n - 2]) {
+      axes.forEach((a, j) => { cols[`v${a}`][i] = (pts[n - 1][j] - pts[n - 2][j]) / dt; });
+    }
+  }
+  fillDerivMagnitudes(cols);
+  return cols;
+}
+
+function fillDerivMagnitudes(cols) {
+  const n = cols.x.length;
+  for (const p of ["v", "a"]) {
+    const [cx, cy, cz] = [cols[`${p}x`], cols[`${p}y`], cols[`${p}z`]];
+    for (let i = 0; i < n; i++) {
+      cols[`${p}3d`][i] = Math.hypot(cx[i], cy[i], cz[i]);
+      cols[`${p}xy`][i] = Math.hypot(cx[i], cy[i]);
+      cols[`${p}xz`][i] = Math.hypot(cx[i], cz[i]);
+      cols[`${p}yz`][i] = Math.hypot(cy[i], cz[i]);
+    }
+  }
+}
+
+function derivSignature(pts) {
+  let s = 0, c = 0;
+  for (const p of pts) if (valid(p)) { s += p[0] + 2 * p[1] + 3 * p[2]; c++; }
+  return `${pts.length}:${c}:${s.toFixed(9)}`;
+}
+
+/** Columns for one marker. Sync: spline results come from the cache, central meanwhile. */
+function markerDerivColumns(idx, method = derivMethod) {
+  const pts = trial.xyz.map(f => f[idx]);
+  if (method === "spline" && boot.server && token) {
+    const key = `${idx}|${trial.rate_hz}|${derivSignature(pts)}`;
+    const hit = derivCache.get(key);
+    if (hit && hit.columns) return { columns: hit.columns, method: "spline", pending: false };
+    if (!hit) ensureDerivColumns(idx, "spline").then(() => drawPlots(), error => status(`Spline derivatives: ${error.message}`, true));
+    return { columns: centralDerivColumns(pts, trial.rate_hz), method: "central", pending: !hit || !hit.error };
+  }
+  return { columns: centralDerivColumns(pts, trial.rate_hz), method: "central", pending: false };
+}
+
+async function ensureDerivColumns(idx, method) {
+  const pts = trial.xyz.map(f => f[idx]);
+  if (method !== "spline") return { columns: centralDerivColumns(pts, trial.rate_hz), method: "central" };
+  if (!boot.server || !token) throw new Error("spline derivatives need the local GUI session");
+  const key = `${idx}|${trial.rate_hz}|${derivSignature(pts)}`;
+  const hit = derivCache.get(key);
+  if (hit && hit.columns) return { columns: hit.columns, method: "spline" };
+  if (derivCache.size > 48) derivCache.clear();
+  derivCache.set(key, { pending: true });
+  try {
+    const response = await fetch("/api/analyze/marker_derivatives", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ xyz: pts.map(p => (valid(p) ? p : [null, null, null])), rate_hz: trial.rate_hz, method: "spline" }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || "derivative request failed");
+    const columns = {};
+    for (const k of DERIV_KEYS) columns[k] = (body.columns[k] || []).map(v => (v === null ? NaN : v));
+    derivCache.set(key, { columns });
+    return { columns, method: "spline" };
+  } catch (error) {
+    derivCache.set(key, { error: true });
+    throw error;
+  }
+}
+
+function derivSeries(mode, plotId, colors) {
+  const d = parseDerivMode(mode);
+  const { columns, method, pending } = markerDerivColumns(activeMarkerIndex);
+  const isVel = d.kind === "vel";
+  const p = isVel ? "v" : "a", sym = isVel ? "V" : "A", unit = isVel ? "m/s" : "m/s²";
+  const tag = method === "spline" ? " · spline" : (pending ? " · spline…" : "");
+  if (d.part === "xyz") {
+    const isPlot2 = plotId === 2 || plotId === "panel-plot2" || (typeof plotId === "string" && plotId.includes("plot2"));
+    const vis = isPlot2 ? plot2CurveVisibility : plot1CurveVisibility;
+    const out = [];
+    for (const [axis, color] of [["x", colors.colX], ["y", colors.colY], ["z", colors.colZ]]) {
+      if (vis[axis]) out.push({ name: `${sym}${axis} (${unit})${tag}`, color, values: columns[`${p}${axis}`] });
+    }
+    return out.length ? out : [{ name: `${sym}z (${unit})${tag}`, color: colors.colZ, values: columns[`${p}z`] }];
+  }
+  const label = d.part === "3d" ? "3D" : d.part.toUpperCase();
+  return [{ name: `|${sym}| ${label} (${unit})${tag}`, color: colors.colSpeed, values: columns[`${p}${d.part}`] }];
+}
+
+function derivModeValues(mode) {
+  const d = parseDerivMode(mode);
+  if (!d) return null;
+  const p = d.kind === "vel" ? "v" : "a";
+  return markerDerivColumns(activeMarkerIndex).columns[`${p}${d.part === "xyz" ? "z" : d.part}`];
+}
+
+function csvNumber(v) {
+  return Number.isFinite(v) ? v.toFixed(6) : "";
+}
+
+function derivFileStem() {
+  const stem = (trial.name || "trial").replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "_");
+  const marker = String(trial.labels[activeMarkerIndex] || `marker_${activeMarkerIndex + 1}`).replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `${stem}_${marker}`;
+}
+
+/** Export exactly the curves the plot shows (one column per series). */
+async function exportPlottedSeriesCsv(mode, plotId) {
+  if (parseDerivMode(mode) && derivMethod === "spline") {
+    try { await ensureDerivColumns(activeMarkerIndex, "spline"); } catch (error) { status(`Spline derivatives: ${error.message}`, true); return; }
+  }
+  const series = getSeriesForMode(mode, plotId);
+  if (!series.length) { status("Nothing to export for this plot mode.", true); return; }
+  const rate = trial.rate_hz > 0 ? trial.rate_hz : 100;
+  const lines = [["frame", "time_s", ...series.map(s => `"${s.name}"`)].join(",")];
+  for (let f = 0; f < trial.xyz.length; f++) {
+    lines.push([f, (f / rate).toFixed(5), ...series.map(s => csvNumber(s.values[f]))].join(","));
+  }
+  download(lines.join("\n") + "\n", `${derivFileStem()}_${mode.replace("active-", "")}.csv`, "text/csv");
+  status(`Exported ${series.length} plotted series (${trial.xyz.length} frames).`);
+}
+
+/** Position, velocity and acceleration of the active marker: components, 3D and the 3 planes. */
+async function exportMarkerDerivativesCsv() {
+  if (!trial) { status("Load a trial before exporting derivatives.", true); return; }
+  let result;
+  try { result = await ensureDerivColumns(activeMarkerIndex, derivMethod); } catch (error) { status(`Spline derivatives: ${error.message}`, true); return; }
+  const rate = trial.rate_hz > 0 ? trial.rate_hz : 100;
+  const lines = [["frame", "time_s", ...DERIV_KEYS].join(",")];
+  for (let f = 0; f < trial.xyz.length; f++) {
+    lines.push([f, (f / rate).toFixed(5), ...DERIV_KEYS.map(k => csvNumber(result.columns[k][f]))].join(","));
+  }
+  download(lines.join("\n") + "\n", `${derivFileStem()}_derivatives_${result.method}.csv`, "text/csv");
+  status(`Exported position, velocity and acceleration (${result.method}, ${trial.xyz.length} frames, SI units).`);
+}
+
+function syncDerivMethodUI() {
+  for (const n of [1, 2]) {
+    const sel = $(`plot${n}-deriv-method`);
+    if (!sel) continue;
+    sel.value = derivMethod;
+    const opt = sel.querySelector('option[value="spline"]');
+    if (opt) opt.disabled = !boot.server;
+  }
+}
+
+function initDerivativeControls() {
+  for (const n of [1, 2]) {
+    const sel = $(`plot${n}-deriv-method`);
+    if (sel) {
+      sel.onchange = () => {
+        derivMethod = sel.value === "spline" ? "spline" : "central";
+        syncDerivMethodUI();
+        drawPlots();
+        saveSessionState();
+      };
+    }
+    const btn = $(`btn-export-plot${n}-derivs`);
+    if (btn) btn.onclick = exportMarkerDerivativesCsv;
+  }
+  syncDerivMethodUI();
+}
+
 function getSeriesForMode(mode, plotId = 1) {
+  if (mode === "active-speed") mode = "active-vel-3d"; // sessions saved before derivative modes
   const isLight = currentTheme === "light";
   const colDistance = isLight ? "#b45309" : "#f2c875";
   const colZ = isLight ? "#0f766e" : "#59dec3";
@@ -1787,17 +1995,8 @@ function getSeriesForMode(mode, plotId = 1) {
         values: kinematicsData.euler.map(e => e && Number.isFinite(e[2]) ? e[2] : NaN)
       });
     }
-  } else if (mode === "active-speed") {
-    const speedVals = [0];
-    for (let i = 1; i < totalFrames; i++) {
-      const p = trial.xyz[i - 1][activeMarkerIndex], q = trial.xyz[i][activeMarkerIndex];
-      if (valid(p) && valid(q)) {
-        speedVals.push(Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]) * trial.rate_hz);
-      } else {
-        speedVals.push(NaN);
-      }
-    }
-    series.push({ name: "Speed (m/s)", color: colSpeed, values: speedVals });
+  } else if (parseDerivMode(mode)) {
+    series.push(...derivSeries(mode, plotId, { colX, colY, colZ, colSpeed }));
   } else if (mode === "fp-all-fz" && trial.force_plates && trial.force_plates.length) {
     const fpPalette = isLight
       ? ["#ea580c", "#2563eb", "#059669", "#7c3aed"]
@@ -2311,13 +2510,15 @@ function collectViewerState() {
       angleAbsA: $("angle-abs-a") ? $("angle-abs-a").value : "0",
       angleAbsB: $("angle-abs-b") ? $("angle-abs-b").value : "1",
       angleAbsAxis: $("angle-abs-axis") ? $("angle-abs-axis").value : "+Z",
+      derivativeMethod: derivMethod,
       plot1Mode: $("plot1-mode") ? $("plot1-mode").value : "active-xyz",
       plot2Mode: $("plot2-mode") ? $("plot2-mode").value : "active-z",
       plot1CurveVisibility,
       plot2CurveVisibility,
       plotHeight: $("windows-container") ? getComputedStyle($("windows-container")).getPropertyValue("--plot-height").trim() : "170px",
       videoColWidth: $("windows-container") ? getComputedStyle($("windows-container")).getPropertyValue("--video-col-width").trim() : "420px",
-      videoFrameOffset
+      videoFrameOffset,
+      referenceVideo: collectReferenceVideoState()
   };
 }
 
@@ -2485,8 +2686,13 @@ function restoreSessionState(data, state = readSessionState()) {
     if (Number.isFinite(state.videoFrameOffset)) {
       setVideoOffset(state.videoFrameOffset);
     }
-    if (state.plot1Mode && $("plot1-mode")) $("plot1-mode").value = state.plot1Mode;
-    if (state.plot2Mode && $("plot2-mode")) $("plot2-mode").value = state.plot2Mode;
+    const savedMode = m => (m === "active-speed" ? "active-vel-3d" : m);
+    if (state.plot1Mode && $("plot1-mode")) $("plot1-mode").value = savedMode(state.plot1Mode);
+    if (state.plot2Mode && $("plot2-mode")) $("plot2-mode").value = savedMode(state.plot2Mode);
+    if (state.derivativeMethod === "spline" || state.derivativeMethod === "central") {
+      derivMethod = state.derivativeMethod;
+      syncDerivMethodUI();
+    }
     if (state.plot1CurveVisibility && typeof state.plot1CurveVisibility === "object") {
       plot1CurveVisibility = { ...plot1CurveVisibility, ...state.plot1CurveVisibility };
     }
@@ -2800,7 +3006,8 @@ $("play").onclick = () => {
   if (!trial) return;
   if (playing) pause();
   else {
-    if (frame >= trial.xyz.length - 1) frame = 0;
+    const [playLo, playHi] = activePlayRange();
+    if (frame >= playHi || frame < playLo) frame = playLo;
     playing = true;
     lastTick = performance.now();
     $("play").textContent = "Pause";
@@ -2853,41 +3060,54 @@ function tick(now) {
       if (hasActiveVideo) {
         const currentVidTime = video.currentTime;
         let targetFrame = Math.round(currentVidTime * trial.rate_hz - videoFrameOffset);
+        const [playLo, playHi] = activePlayRange();
 
-        if (targetFrame >= trial.xyz.length || video.ended) {
+        if (targetFrame > playHi || video.ended) {
           if ($("loop") && $("loop").checked) {
-            frame = 0;
-            video.currentTime = Math.max(0, videoFrameOffset / trial.rate_hz);
+            frame = playLo;
+            video.currentTime = Math.max(0, (playLo + videoFrameOffset) / trial.rate_hz);
             video.play().catch(() => {});
           } else {
-            frame = trial.xyz.length - 1;
+            frame = playHi;
             pause();
           }
-        } else if (targetFrame < 0) {
-          targetFrame = 0;
+        } else if (targetFrame < playLo) {
+          targetFrame = playLo;
         }
 
-        if (playing && targetFrame !== frame && targetFrame < trial.xyz.length) {
+        if (playing && targetFrame !== frame && targetFrame <= playHi) {
           frame = targetFrame;
           draw();
         }
       } else {
-        elapsed += (now - lastTick) / 1000 * trial.rate_hz * Number($("speed").value);
+        // rAF timestamps can precede the performance.now() taken when Play was clicked:
+        // never let a negative step move playback backwards (e.g. to frame -1 or before In).
+        elapsed += Math.max(0, now - lastTick) / 1000 * trial.rate_hz * Number($("speed").value);
         const advance = Math.floor(elapsed);
         elapsed -= advance;
         if (advance) {
+          const [playLo, playHi] = activePlayRange();
           frame += advance;
-          if (frame >= trial.xyz.length) {
+          if (frame > playHi) {
             if ($("loop") && $("loop").checked) {
-              frame %= trial.xyz.length;
+              frame = playLo + ((frame - playLo) % (playHi - playLo + 1));
             } else {
-              frame = trial.xyz.length - 1;
+              frame = playHi;
               pause();
             }
           }
           draw();
         }
       }
+    }
+    if (videoSuper.enabled && playing) syncVideoB();
+    const refA = $("ref-video"), refB = $("ref-video-b");
+    if (overlayActive()) {
+      const moving = (refA && !refA.paused) || (refB && !refB.paused) || superDrag
+        || now < videoOverlayHotUntil;
+      if (videoOverlayDirty || moving) renderVideoOverlay();
+    } else if ($("video-overlay-canvas") && !$("video-overlay-canvas").hidden) {
+      renderVideoOverlay();
     }
   } catch (err) {
     console.error("Render loop error:", err);
@@ -4460,8 +4680,10 @@ function syncPopoutContent(paneId) {
     const mainVideo = $("ref-video");
     if (popVideo && mainVideo && mainVideo.src && trial && mainVideo.duration) {
       if (popVideo.src !== mainVideo.src) popVideo.src = mainVideo.src;
-      const targetTime = Math.min(mainVideo.duration, frame / trial.rate_hz);
-      if (Math.abs(popVideo.currentTime - targetTime) > 0.04) popVideo.currentTime = targetTime;
+      const targetTime = Math.max(0, Math.min(mainVideo.duration, (frame + videoFrameOffset) / trial.rate_hz));
+      // Seek tightly while paused; while playing only correct real drift (seeks stutter).
+      const tolerance = playing ? 0.25 : 0.02;
+      if (Math.abs(popVideo.currentTime - targetTime) > tolerance) popVideo.currentTime = targetTime;
       const speed = Number($("speed") ? $("speed").value : 1) || 1;
       if (Math.abs(popVideo.playbackRate - speed) > 1e-6) popVideo.playbackRate = speed;
       if (playing && popVideo.paused) popVideo.play().catch(() => {});
@@ -4734,6 +4956,8 @@ async function pickAndEnsureVideo() {
       file: null,
       isServer: true,
       transcodedFrom: data.original_name || null,
+      fps: data.fps,
+      path: data.path,
     });
     updateCameraSelectorUI();
     if (data.transcoded) {
@@ -4754,6 +4978,8 @@ function applyPlayableVideoSource(item, data) {
   item.name = data.name || item.name;
   item.isServer = true;
   item.file = null;
+  if (Number.isFinite(data.fps) && data.fps > 0) item.fps = data.fps;
+  if (data.path) item.path = data.path;
   item.transcodedFrom = data.original_name || item.transcodedFrom || null;
 }
 
@@ -4767,22 +4993,27 @@ async function switchVideoCamera(index, opts = {}) {
   if (!video) return;
 
   const wasPlaying = playing;
-  const currentMocapTime = trial && trial.rate_hz ? frame / trial.rate_hz : 0;
   const allowRecover = opts.allowRecover !== false;
+  // A slower ensure for an earlier selection must not overwrite a newer one.
+  const myToken = ++videoSwitchToken;
 
   if ($("video-mismatch-panel")) $("video-mismatch-panel").hidden = true;
 
   if (boot.server && item.isServer && !opts.skipEnsure) {
     try {
       const ensured = await ensureServerBrowserVideo(item);
+      if (myToken !== videoSwitchToken) return;
       if (ensured) applyPlayableVideoSource(item, ensured);
     } catch (err) {
+      if (myToken !== videoSwitchToken) return;
       status(
         `Could not prepare "${item.name}" for browser playback. ${err.message || err}`,
         true
       );
     }
   }
+  if (myToken !== videoSwitchToken) return;
+  const currentMocapTime = trial && trial.rate_hz ? frame / trial.rate_hz : 0;
 
   video.onerror = () => {
     if (allowRecover && boot.server && item.file) {
@@ -4799,6 +5030,7 @@ async function switchVideoCamera(index, opts = {}) {
   };
 
   video.onloadedmetadata = () => {
+    if (myToken !== videoSwitchToken) return;
     const targetTime = Math.max(0, Math.min(video.duration, currentMocapTime + (videoFrameOffset / (trial ? trial.rate_hz : 100))));
     video.currentTime = targetTime;
     const speed = Number($("speed") ? $("speed").value : 1) || 1;
@@ -4819,6 +5051,8 @@ async function switchVideoCamera(index, opts = {}) {
   video.src = item.url;
   video.load();
   updateCameraSelectorUI();
+  updateSuperUI();
+  markVideoOverlayDirty();
 }
 
 async function loadVideoFiles(fileList) {
@@ -4848,6 +5082,8 @@ async function loadVideoFiles(fileList) {
           file: null,
           isServer: true,
           transcodedFrom: data.original_name || f.name,
+          fps: data.fps,
+          path: data.path,
         });
         if (firstIdx === -1) firstIdx = idx;
         if (data.transcoded) {
@@ -4920,7 +5156,7 @@ async function checkCompanionVideos() {
       let addedAny = false;
       data.videos.forEach(v => {
         const url = `/api/video?name=${encodeURIComponent(v.name)}`;
-        addVideoSource({ name: v.name, url, file: null, isServer: true });
+        addVideoSource({ name: v.name, url, file: null, isServer: true, path: v.path || null });
         addedAny = true;
       });
       if (addedAny) {
@@ -4979,6 +5215,10 @@ if ($("btn-close-video")) {
         try { URL.revokeObjectURL(item.url); } catch (_) {}
       }
     });
+    setVideoSuperEnabled(false);
+    videoSuper = defaultVideoSuper();
+    dltProj = null;
+    updateDltBar();
     refVideosList = [];
     activeVideoIndex = -1;
     refVideoFile = null;
@@ -5119,20 +5359,1017 @@ function syncRefVideo() {
   }
 
   if (playing) {
-    if (video.paused) {
+    // Never restart an ended video from 0 while mocap keeps playing.
+    const videoTime = (frame + videoFrameOffset) / trial.rate_hz;
+    if (video.paused && !video.ended && videoTime < video.duration) {
       video.play().catch(() => {});
     }
   } else {
     if (!video.paused) {
       video.pause();
     }
-    const targetTime = Math.max(0, Math.min(video.duration, (frame + videoFrameOffset) / trial.rate_hz));
-    if (Math.abs(video.currentTime - targetTime) > 0.015) {
+    const rawTime = Math.max(0, Math.min(video.duration, (frame + videoFrameOffset) / trial.rate_hz));
+    // With a known frame rate, park on the middle of the video frame: a time on
+    // a frame boundary is shown as either neighbour depending on the browser.
+    const fpsA = refVideoFile && (refVideoFile.fps > 0 ? refVideoFile.fps : refVideoFile.estFps);
+    const targetTime = fpsA > 0
+      ? Math.min(Math.max(0, video.duration - 1e-3), (Math.floor(rawTime * fpsA + 1e-3) + 0.5) / fpsA)
+      : rawTime;
+    const tolerance = fpsA > 0 ? 0.25 / fpsA : 0.015;
+    if (Math.abs(video.currentTime - targetTime) > tolerance) {
       video.currentTime = targetTime;
     }
   }
+  syncVideoB();
+  if (dltProj) markVideoOverlayDirty();
   updateVideoReadout();
 }
+
+// ---------------------------------------------------------------------------
+// Video superposition (A + B) and DLT3D projection onto video A
+//
+// Video A is #ref-video (the master clock that drives mocap playback). Video B
+// is #ref-video-b; it may be the same file as A. Both are composited on
+// #video-overlay-canvas in A's pixel space, so the live view, the PNG snapshot
+// and the server MP4 export (openbiomech/video_superpose.py) share one model:
+//   matrix  M = superMatrix(state) maps B pixels -> A pixels (canvas order
+//           [a, b, c, d, e, f]); a similarity: scale, rotation, mirror, shift.
+//   time    B time = A time + bOffsetFrames / fps(B).
+//   blend   normal | difference | screen (canvas globalCompositeOperation,
+//           weighted by opacity) | wipe (A left of the line, B over A right).
+// ---------------------------------------------------------------------------
+
+const SUPER_COMPOSITE = { normal: "source-over", difference: "difference", screen: "screen", wipe: "source-over" };
+
+function defaultVideoSuper() {
+  return {
+    enabled: false, bIndex: -1, opacity: 0.5, blend: "normal", wipe: 0.5,
+    bOffsetFrames: 0, scale: 1, rotDeg: 0, tx: 0, ty: 0, flip: false, showB: true,
+  };
+}
+
+function superFitScale(aW, aH, bW, bH) {
+  return Math.min(aW / bW, aH / bH);
+}
+
+/** B pixel -> A pixel affine for a superposition state (B starts contain-fitted, centred). */
+function superMatrix(st, aW, aH, bW, bH) {
+  const k = superFitScale(aW, aH, bW, bH);
+  const th = (st.rotDeg || 0) * Math.PI / 180;
+  const s = (st.scale || 1) * k;
+  const sx = st.flip ? -s : s;
+  const cos = Math.cos(th), sin = Math.sin(th);
+  const a = cos * sx, b = sin * sx, c = -sin * s, d = cos * s;
+  const cx = aW / 2 + (st.tx || 0), cy = aH / 2 + (st.ty || 0);
+  return [a, b, c, d, cx - (a * bW / 2 + c * bH / 2), cy - (b * bW / 2 + d * bH / 2)];
+}
+
+/** Inverse of superMatrix for a similarity with known mirror flag. */
+function superStateFromMatrix(m, flip, aW, aH, bW, bH) {
+  const [a, b, c, d, e, f] = m;
+  const rho = Math.hypot(c, d);
+  const th = Math.atan2(-c, d);
+  const mx = a * bW / 2 + c * bH / 2 + e;
+  const my = b * bW / 2 + d * bH / 2 + f;
+  return { scale: rho / superFitScale(aW, aH, bW, bH), rotDeg: th * 180 / Math.PI, tx: mx - aW / 2, ty: my - aH / 2, flip: !!flip };
+}
+
+function affineApply(m, x, y) {
+  return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+}
+
+/** m1 after m2 (apply m2 first). */
+function affineMul(m1, m2) {
+  return [
+    m1[0] * m2[0] + m1[2] * m2[1], m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3], m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4], m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ];
+}
+
+function affineInvert(m) {
+  const [a, b, c, d, e, f] = m;
+  const det = a * d - b * c;
+  return [d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det];
+}
+
+/** Similarity (optionally mirrored) taking B points p1, p2 onto A points q1, q2. */
+function similarityFromPairs(p1, p2, q1, q2, flip) {
+  const fx = flip ? -1 : 1;
+  const ux = fx * (p2[0] - p1[0]), uy = p2[1] - p1[1];
+  const vx = q2[0] - q1[0], vy = q2[1] - q1[1];
+  const nu = Math.hypot(ux, uy), nv = Math.hypot(vx, vy);
+  if (nu < 1e-9 || nv < 1e-9) return null;
+  const rho = nv / nu;
+  const th = Math.atan2(vy, vx) - Math.atan2(uy, ux);
+  const cos = Math.cos(th), sin = Math.sin(th);
+  const a = cos * rho * fx, b = sin * rho * fx, c = -sin * rho, d = cos * rho;
+  return [a, b, c, d, q1[0] - (a * p1[0] + c * p1[1]), q1[1] - (b * p1[0] + d * p1[1])];
+}
+
+/** Frame rate of a reference video item: server ffprobe, else estimated, else 30. */
+function videoItemFps(item) {
+  if (item && Number.isFinite(item.fps) && item.fps > 0) return item.fps;
+  if (item && Number.isFinite(item.estFps) && item.estFps > 0) return item.estFps;
+  return 30;
+}
+
+/** Estimate fps from presented frames (requestVideoFrameCallback; absent -> no-op). */
+function startFpsEstimate(videoEl, item) {
+  if (!videoEl || !item || (Number.isFinite(item.fps) && item.fps > 0) || item.estFps) return;
+  if (typeof videoEl.requestVideoFrameCallback !== "function") return;
+  const times = [];
+  const onFrame = (_now, meta) => {
+    if (videoEl.src !== item.url && !String(videoEl.src).endsWith(item.url)) return;
+    times.push(meta.mediaTime);
+    if (times.length < 16) {
+      videoEl.requestVideoFrameCallback(onFrame);
+      return;
+    }
+    const deltas = [];
+    for (let i = 1; i < times.length; i++) {
+      const dt = times[i] - times[i - 1];
+      if (dt > 1e-4 && dt < 0.5) deltas.push(dt);
+    }
+    if (deltas.length >= 5) {
+      deltas.sort((x, y) => x - y);
+      item.estFps = 1 / deltas[Math.floor(deltas.length / 2)];
+    }
+  };
+  videoEl.requestVideoFrameCallback(onFrame);
+}
+
+function superBItem() {
+  return videoSuper.bIndex >= 0 ? refVideosList[videoSuper.bIndex] || null : null;
+}
+
+function superActive() {
+  const A = $("ref-video");
+  return !!(videoSuper.enabled && A && A.videoWidth && refVideoFile);
+}
+
+function dltActive() {
+  const A = $("ref-video");
+  return !!(dltProj && A && A.videoWidth && refVideoFile);
+}
+
+function overlayActive() {
+  return superActive() || dltActive() || superMode !== null;
+}
+
+function markVideoOverlayDirty() {
+  videoOverlayDirty = true;
+}
+
+/** Keep redrawing for a short while: after a seek, Firefox can hand drawImage
+ * the previous frame until the new one is presented. */
+function heatVideoOverlay(ms = 250) {
+  videoOverlayDirty = true;
+  videoOverlayHotUntil = Math.max(videoOverlayHotUntil, performance.now() + ms);
+}
+
+/** Redraw whenever a new video frame is presented (requestVideoFrameCallback). */
+function watchPresentedFrames(el) {
+  if (!el || typeof el.requestVideoFrameCallback !== "function") return;
+  const onFrame = () => {
+    markVideoOverlayDirty();
+    el.requestVideoFrameCallback(onFrame);
+  };
+  el.requestVideoFrameCallback(onFrame);
+}
+
+/** Device-pixel view transform of A's contain-fitted rect inside the overlay canvas. */
+function overlayView(canvasEl, aW, aH) {
+  const cw = canvasEl.width, ch = canvasEl.height;
+  const ds = Math.min(cw / aW, ch / aH);
+  return [ds, 0, 0, ds, (cw - aW * ds) / 2, (ch - aH * ds) / 2];
+}
+
+function resizeOverlayCanvas(canvasEl) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(canvasEl.clientWidth * dpr));
+  const h = Math.max(1, Math.round(canvasEl.clientHeight * dpr));
+  if (canvasEl.width !== w || canvasEl.height !== h) {
+    canvasEl.width = w;
+    canvasEl.height = h;
+  }
+}
+
+/** Draw A, then B with the superposition transform/blend, into ctx2 under `view`. */
+function drawSuperComposite(ctx2, view, A, B, st, opts = {}) {
+  const aW = A.videoWidth, aH = A.videoHeight;
+  ctx2.save();
+  ctx2.setTransform(...view);
+  if (opts.hideA) {
+    ctx2.fillStyle = "#000";
+    ctx2.fillRect(0, 0, aW, aH);
+  } else {
+    ctx2.drawImage(A, 0, 0, aW, aH);
+  }
+  const showB = opts.forceB || (st.showB && !opts.hideB);
+  if (B && showB && B.readyState >= 2 && B.videoWidth) {
+    const bW = B.videoWidth, bH = B.videoHeight;
+    const M = superMatrix(st, aW, aH, bW, bH);
+    const blend = opts.forceB ? "normal" : st.blend;
+    ctx2.beginPath();
+    if (blend === "wipe") ctx2.rect(st.wipe * aW, 0, aW - st.wipe * aW, aH);
+    else ctx2.rect(0, 0, aW, aH);
+    ctx2.clip();
+    ctx2.globalAlpha = opts.forceB ? 1 : Math.max(0, Math.min(1, st.opacity));
+    ctx2.globalCompositeOperation = SUPER_COMPOSITE[blend] || "source-over";
+    ctx2.setTransform(...affineMul(view, M));
+    ctx2.drawImage(B, 0, 0, bW, bH);
+  }
+  ctx2.restore();
+  if (st.blend === "wipe" && !opts.forceB && !opts.hideB) {
+    ctx2.save();
+    ctx2.setTransform(...view);
+    ctx2.strokeStyle = "rgba(255,255,255,0.85)";
+    ctx2.lineWidth = 2 / view[0];
+    ctx2.beginPath();
+    ctx2.moveTo(st.wipe * aW, 0);
+    ctx2.lineTo(st.wipe * aW, aH);
+    ctx2.stroke();
+    ctx2.restore();
+  }
+}
+
+// --- DLT3D ------------------------------------------------------------------
+
+/** Parse a vailá .dlt3d/.dlt2d (header frame,dlt_param_1..N) or bare parameter list. */
+function parseDltText(text) {
+  const rows = [];
+  let headerFrame = false;
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const cells = line.split(/[,;\t ]+/).filter(Boolean);
+    const nums = cells.map(Number);
+    if (nums.some(v => !Number.isFinite(v))) {
+      headerFrame = cells[0].toLowerCase() === "frame";
+      continue;
+    }
+    rows.push(nums);
+  }
+  if (!rows.length) throw new Error("no DLT parameters found");
+  let table = rows;
+  if (rows.every(r => r.length === 1)) table = [rows.map(r => r[0])];
+  const width = table[0].length;
+  if (table.some(r => r.length !== width)) throw new Error("DLT rows have different lengths");
+  const hasFrame = headerFrame || width === 12 || width === 9;
+  const frames = table.map(r => (hasFrame ? Math.round(r[0]) : 0));
+  const params = table.map(r => (hasFrame ? r.slice(1) : r.slice()));
+  const n = params[0].length;
+  if (n !== 11 && n !== 8) throw new Error(`expected 11 (DLT3D) or 8 (DLT2D) parameters, got ${n}`);
+  return { frames, params, kind: n === 11 ? 3 : 2 };
+}
+
+/** u, v pixels of world point (X, Y, Z) for 11 DLT3D parameters; null if undefined. */
+function dlt3dProjectPoint(L, X, Y, Z) {
+  const w = L[8] * X + L[9] * Y + L[10] * Z + 1;
+  if (!Number.isFinite(w) || Math.abs(w) < 1e-12) return null;
+  return [(L[0] * X + L[1] * Y + L[2] * Z + L[3]) / w, (L[4] * X + L[5] * Y + L[6] * Z + L[7]) / w];
+}
+
+/** u, v pixels of floor point (X, Y, 0) for 8 DLT2D parameters. */
+function dlt2dProjectPoint(L, X, Y) {
+  const w = L[6] * X + L[7] * Y + 1;
+  if (!Number.isFinite(w) || Math.abs(w) < 1e-12) return null;
+  return [(L[0] * X + L[1] * Y + L[2]) / w, (L[3] * X + L[4] * Y + L[5]) / w];
+}
+
+/** Parameter row for a video frame: last row whose frame <= videoFrame (static camera: row 0). */
+function dltParamsForFrame(proj, videoFrame) {
+  let best = 0;
+  for (let i = 0; i < proj.frames.length; i++) {
+    if (proj.frames[i] <= videoFrame) best = i;
+    else break;
+  }
+  return proj.params[best];
+}
+
+/** Project the trial's file-frame coordinates (before LCS/filter) of mocap frame f to A pixels. */
+function dltProjectFrame(proj, f, videoFrame) {
+  const source = rawLoadedXYZ || (trial && trial.xyz);
+  if (!source || !source[f]) return [];
+  const L = dltParamsForFrame(proj, videoFrame);
+  const k = Number(proj.units) || 1;
+  return source[f].map(p => {
+    if (!p || !valid(p)) return null;
+    return proj.kind === 3
+      ? dlt3dProjectPoint(L, p[0] * k, p[1] * k, p[2] * k)
+      : dlt2dProjectPoint(L, p[0] * k, p[1] * k);
+  });
+}
+
+function drawDltProjection(ctx2, view, A, opts = {}) {
+  if (!dltProj || !trial) return;
+  const fpsA = videoItemFps(refVideoFile);
+  const videoFrame = Math.max(0, Math.floor(A.currentTime * fpsA + 1e-3));
+  const uv = dltProjectFrame(dltProj, frame, videoFrame);
+  const sc = view[0];
+  const toCanvas = p => [p[0] * sc + view[4], p[1] * sc + view[5]];
+  const aW = A.videoWidth, aH = A.videoHeight;
+  let inside = 0, total = 0;
+  ctx2.save();
+  ctx2.setTransform(1, 0, 0, 1, 0, 0);
+  // Marker size in output pixels: device pixels live, ~1080p-relative in a snapshot.
+  const dpr = opts.pixelScale || Math.max(1, window.devicePixelRatio || 1);
+  if (dltProj.showBones && skeletonPairs.length) {
+    ctx2.lineWidth = 2 * dpr;
+    for (const pair of skeletonPairs) {
+      const p = uv[pair[0]], q = uv[pair[1]];
+      if (!p || !q) continue;
+      const a = toCanvas(p), b = toCanvas(q);
+      ctx2.strokeStyle = skeletonColor === "auto" ? (pair[3] || getBoneColor(pair[0], pair[1])) : skeletonColor;
+      ctx2.beginPath();
+      ctx2.moveTo(a[0], a[1]);
+      ctx2.lineTo(b[0], b[1]);
+      ctx2.stroke();
+    }
+  }
+  for (let i = 0; i < uv.length; i++) {
+    const p = uv[i];
+    if (!p) continue;
+    total++;
+    if (p[0] >= 0 && p[0] <= aW && p[1] >= 0 && p[1] <= aH) inside++;
+    if (!dltProj.showMarkers && !dltProj.showLabels) continue;
+    const c = toCanvas(p);
+    if (dltProj.showMarkers) {
+      ctx2.fillStyle = i === activeMarkerIndex ? "#facc15" : "#22d3ee";
+      ctx2.strokeStyle = "rgba(0,0,0,0.8)";
+      ctx2.lineWidth = 1 * dpr;
+      ctx2.beginPath();
+      ctx2.arc(c[0], c[1], 3.5 * dpr, 0, Math.PI * 2);
+      ctx2.fill();
+      ctx2.stroke();
+    }
+    if (dltProj.showLabels && trial.labels && trial.labels[i]) {
+      ctx2.fillStyle = "#fff";
+      ctx2.font = `${11 * dpr}px sans-serif`;
+      ctx2.fillText(String(trial.labels[i]), c[0] + 5 * dpr, c[1] - 5 * dpr);
+    }
+  }
+  ctx2.restore();
+  dltProj.lastInside = inside;
+  dltProj.lastTotal = total;
+}
+
+function updateDltBar() {
+  const bar = $("video-dlt-bar");
+  if (bar) bar.hidden = !dltProj;
+  if ($("btn-video-dlt")) $("btn-video-dlt").classList.toggle("active", !!dltProj);
+  if (!dltProj) return;
+  if ($("dlt-name")) $("dlt-name").textContent = `${dltProj.name}${dltProj.kind === 2 ? " (DLT2D: floor Z=0)" : ""}`;
+  if ($("dlt-show-markers")) $("dlt-show-markers").checked = dltProj.showMarkers;
+  if ($("dlt-show-bones")) $("dlt-show-bones").checked = dltProj.showBones;
+  if ($("dlt-show-labels")) $("dlt-show-labels").checked = dltProj.showLabels;
+  if ($("dlt-units")) $("dlt-units").value = String(dltProj.units);
+}
+
+function setDltProjection(name, parsed, opts = {}) {
+  dltProj = {
+    name, frames: parsed.frames, params: parsed.params, kind: parsed.kind,
+    units: Number(opts.units) || 1,
+    showMarkers: opts.showMarkers !== false,
+    showBones: opts.showBones !== false,
+    showLabels: !!opts.showLabels,
+    lastInside: 0, lastTotal: 0,
+  };
+  updateDltBar();
+  showVideoOverlayCanvas();
+  markVideoOverlayDirty();
+  saveSessionState();
+}
+
+async function loadDltFile(file) {
+  try {
+    const parsed = parseDltText(await file.text());
+    setDltProjection(file.name, parsed);
+    if (parsed.kind === 2) {
+      status(`${file.name}: DLT2D maps only the floor plane (Z = 0); markers are drawn at their floor footprint. Use a .dlt3d for 3D projection.`);
+    } else {
+      status(`DLT3D ${file.name} loaded (${parsed.params.length} row${parsed.params.length > 1 ? "s" : ""}): markers projected onto video A.`);
+    }
+  } catch (err) {
+    status(`Could not read DLT file "${file.name}": ${err.message || err}`, true);
+  }
+}
+
+// --- Overlay rendering --------------------------------------------------------
+
+function showVideoOverlayCanvas() {
+  const cv = $("video-overlay-canvas");
+  if (cv) cv.hidden = !overlayActive();
+}
+
+function renderVideoOverlay() {
+  const cv = $("video-overlay-canvas");
+  const A = $("ref-video");
+  if (!cv || !A) return;
+  const active = overlayActive();
+  cv.hidden = !active;
+  videoOverlayDirty = false;
+  if (!active || !A.videoWidth) return;
+  resizeOverlayCanvas(cv);
+  const ctx2 = cv.getContext("2d");
+  ctx2.setTransform(1, 0, 0, 1, 0, 0);
+  ctx2.clearRect(0, 0, cv.width, cv.height);
+  const view = overlayView(cv, A.videoWidth, A.videoHeight);
+  const B = $("ref-video-b");
+  const aligning = superMode && superMode.kind === "align";
+  if (superActive() || aligning) {
+    ctx2.fillStyle = "#000";
+    ctx2.fillRect(0, 0, cv.width, cv.height);
+    drawSuperComposite(ctx2, view, A, B, videoSuper, {
+      hideB: aligning && superMode.stage < 2,
+      hideA: aligning && superMode.stage >= 2,
+      forceB: aligning && superMode.stage >= 2,
+    });
+  }
+  if (dltActive() && !aligning) drawDltProjection(ctx2, view, A);
+  if (aligning) drawAlignPicks(ctx2, view, A, B);
+  if (dltProj && $("dlt-status")) {
+    $("dlt-status").textContent = dltProj.lastTotal ? `${dltProj.lastInside}/${dltProj.lastTotal} in frame` : "";
+  }
+}
+
+function drawAlignPicks(ctx2, view, A, B) {
+  const picks = superMode.stage < 2 ? superMode.a : superMode.b;
+  let m = view;
+  if (superMode.stage >= 2 && B && B.videoWidth) {
+    m = affineMul(view, superMatrix(videoSuper, A.videoWidth, A.videoHeight, B.videoWidth, B.videoHeight));
+  }
+  ctx2.save();
+  ctx2.setTransform(1, 0, 0, 1, 0, 0);
+  const r = 7 * (window.devicePixelRatio || 1);
+  picks.forEach((p, i) => {
+    const c = affineApply(m, p[0], p[1]);
+    ctx2.strokeStyle = i === 0 ? "#f97316" : "#22d3ee";
+    ctx2.lineWidth = 2;
+    ctx2.beginPath();
+    ctx2.arc(c[0], c[1], r, 0, Math.PI * 2);
+    ctx2.moveTo(c[0] - r * 1.6, c[1]);
+    ctx2.lineTo(c[0] + r * 1.6, c[1]);
+    ctx2.moveTo(c[0], c[1] - r * 1.6);
+    ctx2.lineTo(c[0], c[1] + r * 1.6);
+    ctx2.stroke();
+  });
+  ctx2.restore();
+}
+
+// --- B synchronisation ------------------------------------------------------
+
+/** Keep B on A's clock (+ B offset). Paused: seek to B's mid-frame; playing: rate-nudge, hard-seek past 2 frames. */
+function syncVideoB() {
+  if (!videoSuper.enabled) return;
+  const A = $("ref-video"), B = $("ref-video-b");
+  const item = superBItem();
+  if (!A || !B || !item || !B.duration || !A.duration) return;
+  const fpsB = videoItemFps(item);
+  const raw = A.currentTime + videoSuper.bOffsetFrames / fpsB;
+  const outside = raw < 0 || raw >= B.duration;
+  const target = Math.max(0, Math.min(B.duration - 0.5 / fpsB, raw));
+  const aPlaying = !A.paused && !A.ended;
+  if (aPlaying && !outside) {
+    const err = B.currentTime - target;
+    if (B.paused) {
+      B.currentTime = target;
+      B.playbackRate = A.playbackRate;
+      B.play().catch(() => {});
+    } else if (Math.abs(err) > 2 / fpsB) {
+      B.currentTime = target;
+    } else {
+      const nudge = Math.max(-0.1, Math.min(0.1, err * 2));
+      B.playbackRate = Math.max(0.0625, A.playbackRate * (1 - nudge));
+    }
+    return;
+  }
+  if (!B.paused) B.pause();
+  if (Math.abs(B.playbackRate - A.playbackRate) > 1e-6) B.playbackRate = A.playbackRate;
+  const mid = (Math.floor(target * fpsB + 1e-3) + 0.5) / fpsB;
+  const goal = Math.min(B.duration, mid);
+  if (Math.abs(B.currentTime - goal) > 0.25 / fpsB && !B.seeking) {
+    B.currentTime = goal;
+  }
+}
+
+async function setSuperB(index) {
+  if (index < 0 || index >= refVideosList.length) return;
+  videoSuper.bIndex = index;
+  const item = refVideosList[index];
+  const myToken = ++superBToken;
+  if (boot.server && item.isServer && !(item.fps > 0)) {
+    try {
+      const ensured = await ensureServerBrowserVideo(item);
+      if (myToken !== superBToken) return;
+      if (ensured) applyPlayableVideoSource(item, ensured);
+    } catch (err) {
+      status(`Could not prepare "${item.name}" as video B: ${err.message || err}`, true);
+    }
+  }
+  if (myToken !== superBToken) return;
+  const B = $("ref-video-b");
+  if (!B) return;
+  B.hidden = false;
+  if (!String(B.src).endsWith(item.url)) {
+    B.src = item.url;
+    B.load();
+  } else {
+    applyPendingSuperMatrix();
+    syncVideoB();
+  }
+  updateSuperUI();
+  markVideoOverlayDirty();
+}
+
+function setVideoSuperEnabled(on) {
+  const A = $("ref-video"), B = $("ref-video-b");
+  if (on && (!refVideoFile || !A || !A.videoWidth)) {
+    status("Load a reference video (A) before turning on superposition.", true);
+    return;
+  }
+  videoSuper.enabled = !!on;
+  if (on) {
+    let idx = videoSuper.bIndex;
+    if (idx < 0 || idx >= refVideosList.length) {
+      // Default B: another camera when there is one, else the same video twice.
+      idx = refVideosList.findIndex((_, i) => i !== activeVideoIndex);
+      if (idx < 0) idx = activeVideoIndex;
+    }
+    setSuperB(idx);
+    status("Superposition on: B is drawn over A. Use B sync to align events, ✥ Move or ⌖ 2-pt to align the images.");
+  } else {
+    cancelSuperMode();
+    if (B) {
+      B.pause();
+      B.removeAttribute("src");
+      B.load();
+      B.hidden = true;
+    }
+  }
+  updateSuperUI();
+  showVideoOverlayCanvas();
+  markVideoOverlayDirty();
+  saveSessionState();
+}
+
+function updateSuperUI() {
+  if ($("btn-video-super")) $("btn-video-super").classList.toggle("active", videoSuper.enabled);
+  const bar = $("video-super-bar");
+  if (bar) bar.hidden = !videoSuper.enabled;
+  const sel = $("super-b-select");
+  if (sel) {
+    sel.replaceChildren(...refVideosList.map((v, idx) => {
+      const opt = document.createElement("option");
+      opt.value = String(idx);
+      opt.textContent = `${idx === activeVideoIndex ? "A = " : ""}${v.name}`;
+      return opt;
+    }));
+    if (videoSuper.bIndex >= 0) sel.value = String(videoSuper.bIndex);
+  }
+  const pct = Math.round(videoSuper.opacity * 100);
+  if ($("super-opacity")) $("super-opacity").value = String(pct);
+  if ($("super-opacity-val")) $("super-opacity-val").textContent = `${pct}%`;
+  if ($("super-blend")) $("super-blend").value = videoSuper.blend;
+  if ($("super-wipe")) {
+    $("super-wipe").hidden = videoSuper.blend !== "wipe";
+    $("super-wipe").value = String(Math.round(videoSuper.wipe * 100));
+  }
+  const off = videoSuper.bOffsetFrames;
+  if ($("super-offset-val")) $("super-offset-val").textContent = `${off > 0 ? "+" : ""}${off} f`;
+  if ($("super-show-b")) $("super-show-b").classList.toggle("active", videoSuper.showB);
+  if ($("super-flip")) $("super-flip").classList.toggle("active", videoSuper.flip);
+  if ($("super-adjust")) $("super-adjust").classList.toggle("active", superMode && superMode.kind === "adjust");
+  if ($("super-align")) $("super-align").classList.toggle("active", superMode && superMode.kind === "align");
+  if ($("super-export")) $("super-export").disabled = !boot.server;
+}
+
+function setSuperOffset(frames) {
+  videoSuper.bOffsetFrames = Math.round(frames);
+  updateSuperUI();
+  syncVideoB();
+  markVideoOverlayDirty();
+  saveSessionState();
+}
+
+function superDims() {
+  const A = $("ref-video"), B = $("ref-video-b");
+  if (!A || !B || !A.videoWidth || !B.videoWidth) return null;
+  return [A.videoWidth, A.videoHeight, B.videoWidth, B.videoHeight];
+}
+
+function applySuperMatrix(m) {
+  const dims = superDims();
+  if (!dims || !m) return;
+  Object.assign(videoSuper, superStateFromMatrix(m, videoSuper.flip, ...dims));
+  markVideoOverlayDirty();
+}
+
+// --- Move / 2-point align interaction -----------------------------------------
+
+function setSuperHint(text) {
+  const hint = $("video-super-hint");
+  if (!hint) return;
+  hint.hidden = !text;
+  hint.textContent = text || "";
+}
+
+function setSuperMode(mode) {
+  superMode = mode;
+  const cv = $("video-overlay-canvas");
+  if (cv) {
+    cv.style.pointerEvents = mode ? "auto" : "none";
+    cv.style.cursor = mode ? (mode.kind === "adjust" ? "move" : "crosshair") : "";
+  }
+  if (!mode) setSuperHint("");
+  else if (mode.kind === "adjust") setSuperHint("Drag: move B · Shift+drag: rotate · Wheel: scale · Esc: done");
+  else setSuperHint(["Click landmark 1 on A", "Click landmark 2 on A", "Click the same landmark 1 on B", "Click the same landmark 2 on B"][mode.stage] + " · Esc: cancel");
+  updateSuperUI();
+  showVideoOverlayCanvas();
+  markVideoOverlayDirty();
+}
+
+function cancelSuperMode() {
+  if (superMode) setSuperMode(null);
+}
+
+function overlayPointerToA(e) {
+  const cv = $("video-overlay-canvas"), A = $("ref-video");
+  const rect = cv.getBoundingClientRect();
+  const dpr = cv.width / Math.max(1, rect.width);
+  const view = overlayView(cv, A.videoWidth, A.videoHeight);
+  const x = (e.clientX - rect.left) * dpr, y = (e.clientY - rect.top) * dpr;
+  return [(x - view[4]) / view[0], (y - view[5]) / view[0]];
+}
+
+function onOverlayPointerDown(e) {
+  if (!superMode) return;
+  const dims = superDims();
+  if (!dims) return;
+  e.preventDefault();
+  const pA = overlayPointerToA(e);
+  if (superMode.kind === "align") {
+    if (superMode.stage < 2) {
+      superMode.a.push(pA);
+    } else {
+      const M = superMatrix(videoSuper, ...dims);
+      superMode.b.push(affineApply(affineInvert(M), pA[0], pA[1]));
+    }
+    superMode.stage += 1;
+    if (superMode.stage >= 4) {
+      const m = similarityFromPairs(superMode.b[0], superMode.b[1], superMode.a[0], superMode.a[1], videoSuper.flip);
+      setSuperMode(null);
+      if (m) {
+        applySuperMatrix(m);
+        status(`B aligned to A: scale ${videoSuper.scale.toFixed(3)}, rotation ${videoSuper.rotDeg.toFixed(1)}°.`);
+        saveSessionState();
+      } else {
+        status("Alignment needs two distinct landmarks on each video.", true);
+      }
+    } else {
+      setSuperMode(superMode);
+    }
+    return;
+  }
+  // adjust: drag to move, Shift+drag to rotate about B's centre
+  const cv = $("video-overlay-canvas");
+  cv.setPointerCapture(e.pointerId);
+  const M = superMatrix(videoSuper, ...dims);
+  const centre = affineApply(M, dims[2] / 2, dims[3] / 2);
+  superDrag = { start: pA, state: { ...videoSuper }, centre, rotate: e.shiftKey };
+}
+
+function onOverlayPointerMove(e) {
+  if (!superDrag || !superMode || superMode.kind !== "adjust") return;
+  const p = overlayPointerToA(e);
+  const s0 = superDrag.state;
+  if (superDrag.rotate) {
+    const c = superDrag.centre;
+    const a0 = Math.atan2(superDrag.start[1] - c[1], superDrag.start[0] - c[0]);
+    const a1 = Math.atan2(p[1] - c[1], p[0] - c[0]);
+    videoSuper.rotDeg = s0.rotDeg + (a1 - a0) * 180 / Math.PI;
+  } else {
+    videoSuper.tx = s0.tx + (p[0] - superDrag.start[0]);
+    videoSuper.ty = s0.ty + (p[1] - superDrag.start[1]);
+  }
+  markVideoOverlayDirty();
+}
+
+function onOverlayPointerUp() {
+  if (superDrag) {
+    superDrag = null;
+    saveSessionState();
+  }
+}
+
+function onOverlayWheel(e) {
+  if (!superMode || superMode.kind !== "adjust") return;
+  const dims = superDims();
+  if (!dims) return;
+  e.preventDefault();
+  const factor = Math.exp(-e.deltaY * 0.0015);
+  const P = overlayPointerToA(e);
+  // Scale about the cursor: T(P) S(f) T(-P) M
+  const M = superMatrix(videoSuper, ...dims);
+  const S = [factor, 0, 0, factor, P[0] * (1 - factor), P[1] * (1 - factor)];
+  applySuperMatrix(affineMul(S, M));
+  saveSessionState();
+}
+
+function swapSuperAB() {
+  const dims = superDims();
+  const itemA = refVideoFile, itemB = superBItem();
+  if (!dims || !itemA || !itemB || !trial) return;
+  const fpsA = videoItemFps(itemA), fpsB = videoItemFps(itemB);
+  const [aW, aH, bW, bH] = dims;
+  const Minv = affineInvert(superMatrix(videoSuper, aW, aH, bW, bH));
+  // Old A becomes B: refit the inverse map from two of old-A's corners.
+  const p1 = [0, 0], p2 = [aW, aH];
+  const q1 = affineApply(Minv, ...p1), q2 = affineApply(Minv, ...p2);
+  const m = similarityFromPairs(p1, p2, q1, q2, videoSuper.flip);
+  const offsetS = videoSuper.bOffsetFrames / fpsB;
+  const oldA = activeVideoIndex;
+  const newOffsetA = Math.round(videoFrameOffset + offsetS * trial.rate_hz);
+  videoSuper.bIndex = oldA;
+  videoSuper.bOffsetFrames = Math.round(-offsetS * fpsA);
+  pendingSuperMatrix = m ? { m, flip: videoSuper.flip } : null;
+  switchVideoCamera(refVideosList.indexOf(itemB)).then(() => {
+    setVideoOffset(newOffsetA);
+    setSuperB(oldA);
+  });
+}
+
+/** After a swap, apply the refitted B->A map once both new videos report their size. */
+function applyPendingSuperMatrix() {
+  if (!pendingSuperMatrix) return;
+  const A = $("ref-video"), B = $("ref-video-b"), itemB = superBItem();
+  if (!A || !B || !refVideoFile || !itemB || !A.videoWidth || !B.videoWidth) return;
+  if (!String(A.src).endsWith(refVideoFile.url) || !String(B.src).endsWith(itemB.url)) return;
+  const { m, flip } = pendingSuperMatrix;
+  pendingSuperMatrix = null;
+  videoSuper.flip = flip;
+  applySuperMatrix(m);
+  updateSuperUI();
+}
+
+function superSnapshotName(ext) {
+  const stem = n => String(n || "video").replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "_");
+  const a = stem(refVideoFile && refVideoFile.name);
+  const b = superBItem() ? stem(superBItem().name) : "";
+  return `${a}${b && b !== a ? `__${b}` : ""}_superposed_f${frame + 1}.${ext}`;
+}
+
+function saveSuperSnapshot() {
+  const A = $("ref-video");
+  if (!A || !A.videoWidth) return;
+  const off = document.createElement("canvas");
+  off.width = A.videoWidth;
+  off.height = A.videoHeight;
+  const ctx2 = off.getContext("2d");
+  const view = [1, 0, 0, 1, 0, 0];
+  if (superActive()) drawSuperComposite(ctx2, view, A, $("ref-video-b"), videoSuper);
+  else ctx2.drawImage(A, 0, 0);
+  if (dltActive()) drawDltProjection(ctx2, view, A, { pixelScale: Math.max(1, A.videoHeight / 540) });
+  off.toBlob(blob => {
+    if (!blob) return;
+    downloadBlob(blob, superSnapshotName("png"));
+    status(`Saved ${superSnapshotName("png")}.`);
+  }, "image/png");
+}
+
+async function exportSuperVideo() {
+  if (!boot.server) {
+    status("MP4 export of the superposition requires the local GUI session (mkvis3d gui).", true);
+    return;
+  }
+  const dims = superDims();
+  const itemA = refVideoFile, itemB = superBItem();
+  if (!dims || !itemA || !itemB) {
+    status("Turn on superposition with videos A and B loaded first.", true);
+    return;
+  }
+  const [aW, aH, bW, bH] = dims;
+  const body = {
+    a_name: itemA.name,
+    b_name: itemB.name,
+    matrix: superMatrix(videoSuper, aW, aH, bW, bH),
+    b_offset_s: videoSuper.bOffsetFrames / videoItemFps(itemB),
+    opacity: videoSuper.showB ? videoSuper.opacity : 0,
+    blend: videoSuper.blend,
+    wipe: videoSuper.wipe,
+    a_size: [aW, aH],
+    b_size: [bW, bH],
+  };
+  if ($("super-export")) $("super-export").disabled = true;
+  status("Rendering superposition to MP4 with ffmpeg… (frame-exact, may take a while)");
+  try {
+    const resp = await fetch("/api/export_superposition", {
+      method: "POST",
+      headers: { ...sessionAuthHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `export failed (${resp.status})`);
+    addVideoSource({ name: data.name, url: data.url, file: null, isServer: true, fps: data.fps, path: data.path });
+    updateCameraSelectorUI();
+    updateSuperUI();
+    status(`Saved ${data.name} beside video A (${data.path}); it is now in the camera list and opens as a single video.`);
+  } catch (err) {
+    status(`Superposition export failed: ${err.message || err}`, true);
+  } finally {
+    if ($("super-export")) $("super-export").disabled = !boot.server;
+  }
+}
+
+// --- .vaila persistence -------------------------------------------------------
+
+/** Resolve once a <video> knows its size (or after timeoutMs). */
+function waitForVideoMetadata(el, timeoutMs = 15000) {
+  return new Promise(resolve => {
+    if (!el) return resolve(false);
+    if (el.readyState >= 1 && el.videoWidth) return resolve(true);
+    const done = ok => {
+      clearTimeout(timer);
+      el.removeEventListener("loadedmetadata", onMeta);
+      resolve(ok);
+    };
+    const onMeta = () => done(true);
+    const timer = setTimeout(() => done(el.readyState >= 1 && !!el.videoWidth), timeoutMs);
+    el.addEventListener("loadedmetadata", onMeta);
+  });
+}
+
+function collectReferenceVideoState() {
+  if (!refVideosList.length && !dltProj) return null;
+  return {
+    sources: refVideosList.map(v => ({ name: v.name, path: v.path || null, fps: Number.isFinite(v.fps) ? v.fps : null })),
+    activeIndex: activeVideoIndex,
+    superposition: { ...videoSuper },
+    dlt: dltProj ? {
+      name: dltProj.name, frames: dltProj.frames, params: dltProj.params, kind: dltProj.kind,
+      units: dltProj.units, showMarkers: dltProj.showMarkers, showBones: dltProj.showBones, showLabels: dltProj.showLabels,
+    } : null,
+  };
+}
+
+async function restoreReferenceVideoState(saved) {
+  if (!saved || typeof saved !== "object") return;
+  if (saved.dlt && Array.isArray(saved.dlt.params) && saved.dlt.params.length) {
+    const params = saved.dlt.params;
+    const kind = params[0].length === 11 ? 3 : 2;
+    setDltProjection(String(saved.dlt.name || "calibration.dlt3d"), {
+      frames: Array.isArray(saved.dlt.frames) ? saved.dlt.frames : params.map(() => 0), params, kind,
+    }, saved.dlt);
+  }
+  const sources = Array.isArray(saved.sources) ? saved.sources : [];
+  const paths = sources.map(s => s && s.path).filter(Boolean);
+  if (!boot.server || !paths.length) return;
+  try {
+    const resp = await fetch("/api/register_videos", {
+      method: "POST",
+      headers: { ...sessionAuthHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ paths }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `register_videos failed (${resp.status})`);
+    const byPath = new Map((data.videos || []).map(v => [v.path, v]));
+    const indexBySaved = [];
+    for (const s of sources) {
+      const v = s && s.path ? byPath.get(s.path) : null;
+      indexBySaved.push(v ? addVideoSource({ name: v.name, url: v.url, file: null, isServer: true, fps: v.fps, path: v.path }) : -1);
+    }
+    updateCameraSelectorUI();
+    const aIdx = indexBySaved[saved.activeIndex] ?? -1;
+    if (aIdx >= 0) {
+      await switchVideoCamera(aIdx);
+      // switchVideoCamera returns after load(); superposition needs A's size.
+      await waitForVideoMetadata($("ref-video"));
+    }
+    const sup = saved.superposition;
+    if (sup && aIdx >= 0) {
+      const bIdx = indexBySaved[sup.bIndex] ?? -1;
+      Object.assign(videoSuper, defaultVideoSuper(), sup, { enabled: false, bIndex: bIdx });
+      if (sup.enabled && bIdx >= 0) setVideoSuperEnabled(true);
+      updateSuperUI();
+    }
+    if (data.missing && data.missing.length) {
+      status(`Reference video not found on this computer: ${data.missing.join(", ")}`, true);
+    }
+  } catch (err) {
+    status(`Could not reopen reference videos: ${err.message || err}`, true);
+  }
+}
+
+// --- Wiring -----------------------------------------------------------------
+
+(function wireVideoSuperposition() {
+  const A = $("ref-video"), B = $("ref-video-b"), cv = $("video-overlay-canvas");
+  ["seeked", "loadeddata", "loadedmetadata", "playing", "pause"].forEach(ev => {
+    if (A) A.addEventListener(ev, () => { heatVideoOverlay(); if (ev !== "loadedmetadata") syncVideoB(); });
+    if (B) B.addEventListener(ev, () => heatVideoOverlay());
+  });
+  watchPresentedFrames(A);
+  watchPresentedFrames(B);
+  if (A) A.addEventListener("playing", () => startFpsEstimate(A, refVideoFile));
+  if (A) A.addEventListener("loadedmetadata", applyPendingSuperMatrix);
+  if (B) {
+    B.addEventListener("loadedmetadata", () => {
+      applyPendingSuperMatrix();
+      syncVideoB();
+    });
+    B.addEventListener("playing", () => startFpsEstimate(B, superBItem()));
+    // Offset clicks arrive while B is still seeking; re-check once it lands.
+    B.addEventListener("seeked", syncVideoB);
+    B.addEventListener("error", () => {
+      const item = superBItem();
+      if (videoSuper.enabled && item) status(`Could not decode video B "${item.name}".`, true);
+    });
+  }
+  if (cv) {
+    cv.addEventListener("pointerdown", onOverlayPointerDown);
+    cv.addEventListener("pointermove", onOverlayPointerMove);
+    cv.addEventListener("pointerup", onOverlayPointerUp);
+    cv.addEventListener("pointercancel", onOverlayPointerUp);
+    cv.addEventListener("wheel", onOverlayWheel, { passive: false });
+  }
+  window.addEventListener("resize", markVideoOverlayDirty);
+  const on = (id, ev, fn) => { if ($(id)) $(id).addEventListener(ev, fn); };
+  on("btn-video-super", "click", () => setVideoSuperEnabled(!videoSuper.enabled));
+  on("super-b-select", "change", e => setSuperB(Number(e.target.value)));
+  on("super-opacity", "input", e => {
+    videoSuper.opacity = Number(e.target.value) / 100;
+    updateSuperUI();
+    markVideoOverlayDirty();
+  });
+  on("super-opacity", "change", saveSessionState);
+  on("super-blend", "change", e => {
+    videoSuper.blend = e.target.value;
+    if (videoSuper.blend === "wipe" && videoSuper.opacity < 0.99) videoSuper.opacity = 1;
+    updateSuperUI();
+    markVideoOverlayDirty();
+    saveSessionState();
+  });
+  on("super-wipe", "input", e => {
+    videoSuper.wipe = Number(e.target.value) / 100;
+    markVideoOverlayDirty();
+  });
+  on("super-off-m10", "click", () => setSuperOffset(videoSuper.bOffsetFrames - 10));
+  on("super-off-m1", "click", () => setSuperOffset(videoSuper.bOffsetFrames - 1));
+  on("super-off-p1", "click", () => setSuperOffset(videoSuper.bOffsetFrames + 1));
+  on("super-off-p10", "click", () => setSuperOffset(videoSuper.bOffsetFrames + 10));
+  on("super-show-b", "click", () => {
+    videoSuper.showB = !videoSuper.showB;
+    updateSuperUI();
+    markVideoOverlayDirty();
+  });
+  on("super-flip", "click", () => {
+    const dims = superDims();
+    if (!dims) return;
+    // Mirror B about its own vertical centre line, keeping it where it is.
+    const M = superMatrix(videoSuper, ...dims);
+    const F = [-1, 0, 0, 1, dims[2], 0];
+    videoSuper.flip = !videoSuper.flip;
+    applySuperMatrix(affineMul(M, F));
+    updateSuperUI();
+    saveSessionState();
+  });
+  on("super-adjust", "click", () => setSuperMode(superMode && superMode.kind === "adjust" ? null : { kind: "adjust" }));
+  on("super-align", "click", () => setSuperMode(superMode && superMode.kind === "align" ? null : { kind: "align", stage: 0, a: [], b: [] }));
+  on("super-reset", "click", () => {
+    Object.assign(videoSuper, { scale: 1, rotDeg: 0, tx: 0, ty: 0, flip: false });
+    updateSuperUI();
+    markVideoOverlayDirty();
+    saveSessionState();
+  });
+  on("super-swap", "click", swapSuperAB);
+  on("super-snapshot", "click", saveSuperSnapshot);
+  on("super-export", "click", exportSuperVideo);
+  on("btn-video-dlt", "click", () => {
+    if (!refVideoFile) {
+      status("Load reference video A before a DLT3D calibration.", true);
+      return;
+    }
+    if ($("dlt-file-input")) $("dlt-file-input").click();
+  });
+  on("dlt-file-input", "change", e => {
+    const file = e.target.files && e.target.files[0];
+    if (file) loadDltFile(file);
+    e.target.value = "";
+  });
+  on("dlt-show-markers", "change", e => { if (dltProj) { dltProj.showMarkers = e.target.checked; markVideoOverlayDirty(); } });
+  on("dlt-show-bones", "change", e => { if (dltProj) { dltProj.showBones = e.target.checked; markVideoOverlayDirty(); } });
+  on("dlt-show-labels", "change", e => { if (dltProj) { dltProj.showLabels = e.target.checked; markVideoOverlayDirty(); } });
+  on("dlt-units", "change", e => { if (dltProj) { dltProj.units = Number(e.target.value) || 1; markVideoOverlayDirty(); saveSessionState(); } });
+  on("dlt-close", "click", () => {
+    dltProj = null;
+    updateDltBar();
+    showVideoOverlayCanvas();
+    markVideoOverlayDirty();
+    saveSessionState();
+  });
+  updateSuperUI();
+})();
 
 // Windows Menu Actions
 if ($("action-win-3d")) $("action-win-3d").onclick = () => {
@@ -5830,8 +7067,17 @@ if ($("action-help-github")) {
 }
 
 // Keyboard shortcuts
+// Alt/Option shortcut test. macOS Option rewrites e.key (Option+K -> "˚"),
+// so match the physical key (e.code) and keep e.key for synthetic events.
+function altShortcut(e, letter) {
+  if (!e.altKey) return false;
+  const lower = letter.toLowerCase();
+  return e.code === `Key${letter.toUpperCase()}` || String(e.key || "").toLowerCase() === lower;
+}
+
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
+    cancelSuperMode();
     hideCanvasContextMenu();
     document.querySelectorAll(".modal-backdrop.open").forEach(m => m.classList.remove("open"));
     if (!$("modal-filter").hidden) closeFilterModal();
@@ -5841,12 +7087,12 @@ document.addEventListener("keydown", e => {
     if ($("modal-points") && !$("modal-points").hidden) closePointsModal();
     return;
   }
-  if (e.altKey && (e.key === "k" || e.key === "K")) {
+  if (altShortcut(e, "k")) {
     e.preventDefault();
     openKinematicsModal();
     return;
   }
-  if (e.altKey && (e.key === "l" || e.key === "L")) {
+  if (altShortcut(e, "l")) {
     e.preventDefault();
     openLCSModal();
     return;
@@ -5889,6 +7135,26 @@ document.addEventListener("keydown", e => {
   if (e.code === "ArrowUp") { e.preventDefault(); step(60); return; }
   if (e.code === "Home") { e.preventDefault(); if ($("first")) $("first").click(); }
   if (e.code === "End") { e.preventDefault(); if ($("last")) $("last").click(); }
+  // Leave Cmd/Ctrl+letter to the browser (Cmd+R reload, Cmd+L address bar, ...).
+  if (e.metaKey || e.ctrlKey) return;
+  if (altShortcut(e, "t")) {
+    e.preventDefault();
+    toggleTheme();
+    return;
+  }
+  if (altShortcut(e, "f")) {
+    e.preventDefault();
+    openFilterModal();
+    return;
+  }
+  if (e.altKey) return;
+  if ((e.key === "x" || e.key === "X") && videoSuper.enabled) {
+    e.preventDefault();
+    videoSuper.showB = !videoSuper.showB;
+    updateSuperUI();
+    markVideoOverlayDirty();
+    return;
+  }
   if (e.key === "r" || e.key === "R") fit();
   if (e.key === "g" || e.key === "G") {
     if ($("grid")) { $("grid").checked = !$("grid").checked; draw(); saveSessionState(); }
@@ -5896,19 +7162,9 @@ document.addEventListener("keydown", e => {
   if (e.key === "l" || e.key === "L") {
     if ($("labels")) { $("labels").checked = !$("labels").checked; draw(); saveSessionState(); }
   }
-  if ((e.altKey && (e.key === "t" || e.key === "T")) || (e.shiftKey && (e.key === "T" || e.key === "t"))) {
+  if (e.shiftKey && (e.key === "T" || e.key === "t")) {
     e.preventDefault();
     toggleTheme();
-    return;
-  }
-  if (e.altKey && (e.key === "l" || e.key === "L")) {
-    e.preventDefault();
-    openLCSModal();
-    return;
-  }
-  if (e.altKey && (e.key === "f" || e.key === "F")) {
-    e.preventDefault();
-    openFilterModal();
     return;
   }
   if (!e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key === "t" || e.key === "T")) {
@@ -6323,8 +7579,15 @@ async function saveVailaProject() {
     custom_template: l.customTemplate,
     visible: l.visible,
     color: l.color,
+    offsetFrames: Number(l.offsetFrames) || 0,
+    trimIn: l.trimIn,
+    trimOut: l.trimOut,
     data: l.data,
   }));
+  const activeSync = activeLayerObj();
+  viewerState.activeLayerSync = activeSync
+    ? { offsetFrames: Number(activeSync.offsetFrames) || 0, trimIn: activeSync.trimIn, trimOut: activeSync.trimOut }
+    : null;
   status("Saving complete open .vaila project...");
   try {
     const response = await fetch("/api/export/vaila", {
@@ -6382,12 +7645,23 @@ function loadVailaProject(project) {
     }
     layer.visible = saved.visible !== false;
     if (typeof saved.color === "string") layer.color = saved.color;
+    restoreLayerSync(layer, saved);
   }
+  if (activeLayerObj() && state.activeLayerSync) restoreLayerSync(activeLayerObj(), state.activeLayerSync);
   if (layers.length) {
     fit();
     renderLayersPanel();
   }
   status(`Project ${trial.name} reopened with processing state and saved analyses.`);
+  restoreReferenceVideoState(state.referenceVideo);
+}
+
+function restoreLayerSync(layer, saved) {
+  if (!layer || !saved || typeof saved !== "object") return;
+  const num = v => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  layer.offsetFrames = num(saved.offsetFrames) || 0;
+  layer.trimIn = num(saved.trimIn);
+  layer.trimOut = num(saved.trimOut);
 }
 
 if ($("action-save-vaila")) $("action-save-vaila").onclick = saveVailaProject;
@@ -6500,6 +7774,8 @@ function exportPlotCsv(plotId = "plot1") {
     exportDistanceCsv();
   } else if (mode === "angle-dot-product") {
     exportAngleCsv();
+  } else if (parseDerivMode(mode)) {
+    exportPlottedSeriesCsv(mode, plotId === "plot2" ? 2 : 1);
   } else {
     exportSingleMarkerCSV(activeMarkerIndex);
   }
@@ -6756,6 +8032,12 @@ function makeLayer(data) {
     visible: true,
     color: LAYER_COLORS[layers.length % LAYER_COLORS.length],
     stash: null,
+    // Time sync, in this layer's own frames (like video B sync): the layer shows
+    // frame round(T * rate + offsetFrames) at shared time T. trimIn/trimOut
+    // (inclusive, null = file start/end) hide it outside a window; non-destructive.
+    offsetFrames: 0,
+    trimIn: null,
+    trimOut: null,
   };
   return layer;
 }
@@ -6781,12 +8063,170 @@ function addLayer(data, template = null) {
   return layer;
 }
 
-/** Overlay frame at the active trial's current time; static (1-frame) layers stay at 0. */
+// ── Layer time sync ─────────────────────────────────────────────────────────
+// One shared timeline T in seconds. A layer at rate r with offset o (its own
+// frames) shows frame f = round(T * r + o); for the active trial T = (frame - o) / r.
+
+function activeLayerObj() {
+  return layers.find(l => l.id === activeLayerId) || null;
+}
+
+function layerRate(layer) {
+  if (layer && layer.id === activeLayerId && trial) return trial.rate_hz;
+  return layer && layer.data.rate_hz > 0 ? layer.data.rate_hz : 0;
+}
+
+function layerFrameCount(layer) {
+  if (layer && layer.id === activeLayerId && trial) return trial.xyz.length;
+  return layer ? layer.data.xyz.length : 0;
+}
+
+/** Inclusive [in, out] window of a layer, clamped to its frames. */
+function layerRange(layer) {
+  const n = layerFrameCount(layer);
+  const last = Math.max(0, n - 1);
+  const lo = Number.isFinite(layer && layer.trimIn) ? Math.min(last, Math.max(0, Math.round(layer.trimIn))) : 0;
+  const hi = Number.isFinite(layer && layer.trimOut) ? Math.min(last, Math.max(lo, Math.round(layer.trimOut))) : last;
+  return [lo, hi];
+}
+
+/** Shared time (s) of an active-trial frame. */
+function sharedTime(f = frame) {
+  if (!trial || !(trial.rate_hz > 0)) return 0;
+  const a = activeLayerObj();
+  return (f - (a ? Number(a.offsetFrames) || 0 : 0)) / trial.rate_hz;
+}
+
+/** Layer frame at the shared time, before the window check (may be out of range). */
+function layerFrameRaw(layer) {
+  return Math.round(sharedTime() * layerRate(layer) + (Number(layer.offsetFrames) || 0));
+}
+
+/** Overlay frame at the current shared time, or -1 outside the layer's window (hidden).
+ * Static (1-frame) layers such as the field reference always show frame 0. */
 function layerFrame(layer) {
   const n = layer.data.xyz.length;
   if (n <= 1 || !trial || !(trial.rate_hz > 0)) return 0;
-  const t = frame / trial.rate_hz;
-  return Math.min(n - 1, Math.max(0, Math.round(t * layer.data.rate_hz)));
+  const f = layerFrameRaw(layer);
+  const [lo, hi] = layerRange(layer);
+  return f < lo || f > hi ? -1 : f;
+}
+
+/** Playback window of the active trial: its layer in/out, else the whole trial. */
+function activePlayRange() {
+  if (!trial) return [0, 0];
+  const a = activeLayerObj();
+  return a ? layerRange(a) : [0, trial.xyz.length - 1];
+}
+
+function fmtFrames(v) {
+  const n = Number(v) || 0;
+  return String(Math.round(n * 1000) / 1000);
+}
+
+function setLayerOffset(layer, value) {
+  const v = Number(value);
+  layer.offsetFrames = Number.isFinite(v) ? Math.round(v * 1000) / 1000 : 0;
+  renderLayersPanel();
+  draw();
+}
+
+function setLayerTrim(layer, which, value) {
+  const n = layerFrameCount(layer);
+  const v = value === "" || value === null || value === undefined ? null : Number(value);
+  const clamped = Number.isFinite(v) ? Math.min(n - 1, Math.max(0, Math.round(v))) : null;
+  if (which === "in") layer.trimIn = clamped;
+  else layer.trimOut = clamped;
+  if (layer.trimIn !== null && layer.trimOut !== null && layer.trimIn > layer.trimOut) {
+    if (which === "in") layer.trimOut = layer.trimIn;
+    else layer.trimIn = layer.trimOut;
+  }
+  if (layer.id === activeLayerId) {
+    const [lo, hi] = layerRange(layer);
+    if (frame < lo || frame > hi) frame = Math.min(hi, Math.max(lo, frame));
+  }
+  renderLayersPanel();
+  draw();
+}
+
+/** Frame of this layer under the current shared time, clamped to its file. */
+function layerCurrentFrame(layer) {
+  if (layer.id === activeLayerId) return frame;
+  return Math.min(layer.data.xyz.length - 1, Math.max(0, layerFrameRaw(layer)));
+}
+
+/** Shift every other layer so its in-point (or first frame) starts with the active one's. */
+function alignLayerStarts() {
+  const a = activeLayerObj();
+  if (!a || !trial) {
+    status("Add a layer first: alignment needs at least two trials.", true);
+    return;
+  }
+  const t0 = sharedTime(layerRange(a)[0]);
+  let moved = 0;
+  for (const layer of layers) {
+    if (layer === a || layer.data.xyz.length <= 1) continue;
+    layer.offsetFrames = Math.round((layerRange(layer)[0] - t0 * layerRate(layer)) * 1000) / 1000;
+    moved++;
+  }
+  renderLayersPanel();
+  draw();
+  status(`Aligned the start of ${moved} layer(s) with ${a.name}.`);
+}
+
+function updateLayerFrameReadouts() {
+  for (const el of document.querySelectorAll(".layer-frame-readout")) {
+    const layer = layers.find(l => String(l.id) === el.dataset.layerId);
+    if (!layer) continue;
+    if (layer.data.xyz.length <= 1) {
+      el.textContent = "static";
+      continue;
+    }
+    const f = layer.id === activeLayerId ? frame : layerFrame(layer);
+    el.textContent = f < 0 ? "hidden" : `f ${f + 1}`;
+    el.style.color = f < 0 ? "var(--text-muted)" : "";
+  }
+}
+
+/** Resample one overlay layer to the active trial's rate on the server (markers only). */
+async function resampleLayerToActive(layer) {
+  if (!boot.server || !token) {
+    status("Resampling needs the local GUI session (mkvis3d gui).", true);
+    return;
+  }
+  const target = trial ? trial.rate_hz : 0;
+  const source = layerRate(layer);
+  if (!(target > 0) || !(source > 0) || layer.id === activeLayerId) return;
+  if (Math.abs(target - source) < 1e-9) {
+    status(`${layer.name} already runs at ${source} Hz.`);
+    return;
+  }
+  const kind = $("layer-resample-kind") ? $("layer-resample-kind").value : "linear";
+  const antialias = $("layer-resample-aa") ? $("layer-resample-aa").checked : true;
+  status(`Resampling ${layer.name}: ${source} Hz -> ${target} Hz (${kind})...`);
+  try {
+    const response = await fetch("/api/resample_trial", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ trial: layer.data, rate_hz: target, kind, antialias }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || "Resampling failed.");
+    const ratio = target / source;
+    const scaleFrame = v => (v === null || v === undefined ? null : Math.round(v * ratio));
+    layer.data = body.trial;
+    layer.name = body.trial.name;
+    layer.offsetFrames = Math.round((Number(layer.offsetFrames) || 0) * ratio * 1000) / 1000;
+    layer.trimIn = scaleFrame(layer.trimIn);
+    layer.trimOut = scaleFrame(layer.trimOut);
+    setLayerTemplate(layer, layer.template);
+    renderLayersPanel();
+    draw();
+    const notes = (body.warnings || []).join(" ");
+    status(`${layer.name}: ${body.trial.xyz.length} frames at ${target} Hz. Make it active to export it. ${notes}`.trim());
+  } catch (error) {
+    status(`${layer.name}: ${error.message}`, true);
+  }
 }
 
 function overlayLayers() {
@@ -6871,7 +8311,9 @@ async function activateLayer(id) {
       await fetch(`/api/activate_layer?${params}`, { method: "POST", headers: { "Authorization": `Bearer ${token}` } });
     } catch (e) { /* export falls back to a template-less C3D */ }
   }
-  const time = trial && trial.rate_hz > 0 ? frame / trial.rate_hz : 0;
+  const time = sharedTime();
+  const oldRate = trial && trial.rate_hz > 0 ? trial.rate_hz : 0;
+  const videoTime = refVideoFile && oldRate ? (frame + videoFrameOffset) / oldRate : null;
   const view = { yaw, pitch, zoom, pan: [...pan], center: [...center], span };
   activeLayerId = id;
   switchingLayer = true;
@@ -6884,7 +8326,10 @@ async function activateLayer(id) {
   ({ yaw, pitch, zoom, span } = view);
   pan = view.pan;
   center = view.center;
-  frame = Math.min(trial.xyz.length - 1, Math.max(0, Math.round(time * trial.rate_hz)));
+  frame = Math.min(trial.xyz.length - 1, Math.max(0,
+    Math.round(time * trial.rate_hz + (Number(target.offsetFrames) || 0))));
+  // Keep the reference video on the same instant: its offset counts active-trial frames.
+  if (videoTime !== null && trial.rate_hz > 0) setVideoOffset(videoTime * trial.rate_hz - frame);
   renderLayersPanel();
   draw();
   status(`Active layer: ${target.name}.`);
@@ -7006,7 +8451,61 @@ function renderLayersPanel() {
 
     row.append(radio, vis, color, name, sel, del);
     list.appendChild(row);
+    if (layer.data.xyz.length > 1) list.appendChild(layerSyncRow(layer, isActive));
   }
+  updateLayerFrameReadouts();
+}
+
+function layerSyncRow(layer, isActive) {
+  const row = document.createElement("div");
+  row.className = "layer-sync-row";
+  const mk = (tag, props) => Object.assign(document.createElement(tag), props);
+  const step = d => {
+    const b = mk("button", { type: "button", textContent: d > 0 ? `+${d}` : `${d}`, title: `Shift ${layer.name} by ${d} of its frames` });
+    b.onclick = () => setLayerOffset(layer, (Number(layer.offsetFrames) || 0) + d);
+    return b;
+  };
+  const off = mk("input", { type: "number", step: "any", value: fmtFrames(layer.offsetFrames), title: "Sync offset in this layer's frames (positive shows later frames)" });
+  off.setAttribute("aria-label", `Sync offset of ${layer.name} in its frames`);
+  off.onchange = () => setLayerOffset(layer, off.value);
+
+  const trimInput = (which, label) => {
+    const value = which === "in" ? layer.trimIn : layer.trimOut;
+    const input = mk("input", { type: "number", step: "1", min: "1", max: String(layer.data.xyz.length),
+      value: value === null ? "" : String(value + 1),
+      placeholder: which === "in" ? "1" : String(layer.data.xyz.length),
+      title: `${label} frame of ${layer.name} (1-based; empty = file ${which === "in" ? "start" : "end"})` });
+    input.setAttribute("aria-label", `${label} frame of ${layer.name}`);
+    input.onchange = () => setLayerTrim(layer, which, input.value === "" ? null : Number(input.value) - 1);
+    const here = mk("button", { type: "button", textContent: which === "in" ? "⇤" : "⇥",
+      title: `Set ${label.toLowerCase()} to the frame shown now` });
+    here.onclick = () => setLayerTrim(layer, which, layerCurrentFrame(layer));
+    return [mk("span", { textContent: label.toLowerCase() }), input, here];
+  };
+
+  const label = text => mk("span", { textContent: text, className: "layer-sync-label" });
+  const line1 = mk("div", { className: "layer-sync-line" });
+  line1.append(label("sync"), step(-10), step(-1), off, step(1), step(10));
+  const [inLabel, inInput, inHere] = trimInput("in", "In");
+  const [outLabel, outInput, outHere] = trimInput("out", "Out");
+  inLabel.className = "layer-sync-label";
+  const line2 = mk("div", { className: "layer-sync-line" });
+  line2.append(inLabel, inInput, inHere, outLabel, outInput, outHere);
+  const rate = layerRate(layer);
+  const readout = mk("span", { className: "layer-frame-readout layer-sync-readout" });
+  readout.dataset.layerId = String(layer.id);
+  const line3 = mk("div", { className: "layer-sync-line" });
+  line3.append(label(""), readout, mk("span", { textContent: `· ${Math.round(rate * 1000) / 1000} Hz` }));
+  if (!isActive) {
+    const target = trial ? trial.rate_hz : 0;
+    const resample = mk("button", { type: "button", textContent: "⇄ fps", className: "layer-sync-push",
+      title: `Resample ${layer.name} from ${rate} Hz to the active trial's ${target} Hz` });
+    resample.disabled = !boot.server || !(target > 0) || Math.abs(rate - target) < 1e-9;
+    resample.onclick = () => resampleLayerToActive(layer);
+    line3.append(resample);
+  }
+  row.append(line1, line2, line3);
+  return row;
 }
 
 async function fetchLayerPayload(file) {
@@ -7120,6 +8619,7 @@ async function addFieldReference() {
 }
 
 if ($("action-add-layer-files")) $("action-add-layer-files").onclick = () => $("file-add-layers").click();
+if ($("btn-layers-align-starts")) $("btn-layers-align-starts").onclick = alignLayerStarts;
 if ($("file-add-layers")) {
   $("file-add-layers").onchange = async () => {
     const input = $("file-add-layers");
@@ -8422,17 +9922,8 @@ function updateFilterPreview() {
     rawValues = distances.slice();
   } else if (mode === "active-xyz") {
     rawValues = trial.xyz.map(p => valid(p[activeMarkerIndex]) ? p[activeMarkerIndex][2] : NaN);
-  } else if (mode === "active-speed") {
-    const speedVals = [0];
-    for (let i = 1; i < trial.xyz.length; i++) {
-      const p = trial.xyz[i - 1][activeMarkerIndex], q = trial.xyz[i][activeMarkerIndex];
-      if (valid(p) && valid(q)) {
-        speedVals.push(Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]) * trial.rate_hz);
-      } else {
-        speedVals.push(NaN);
-      }
-    }
-    rawValues = speedVals;
+  } else if (parseDerivMode(mode) || mode === "active-speed") {
+    rawValues = derivModeValues(mode === "active-speed" ? "active-vel-3d" : mode);
   }
 
   if (rawValues) {
@@ -8977,6 +10468,7 @@ function initInterpolationAndPlotControls() {
     };
   };
 
+  initDerivativeControls();
   initChip("btn-plot1-chip-x", 1, "x");
   initChip("btn-plot1-chip-y", 1, "y");
   initChip("btn-plot1-chip-z", 1, "z");

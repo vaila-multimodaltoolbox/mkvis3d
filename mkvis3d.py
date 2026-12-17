@@ -63,7 +63,7 @@ def run(args: list[str] | None = None) -> int:
     if (
         not first_arg.startswith("-")
         and first_arg not in known_commands
-        and Path(first_arg).suffix.lower() in {".c3d", ".csv", ".3d"}
+        and Path(first_arg).suffix.lower() in {".c3d", ".csv", ".3d", ".vaila"}
     ):
         return main(["gui", *args])
 

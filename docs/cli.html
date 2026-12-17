@@ -79,14 +79,23 @@ no CDN — <code>openbiomech/viewer.py</code>/<code>.html</code>/<code>.js</code
 it in the default browser. Supports C3D/CSV/.3d upload, complete <code>.vaila</code>
 project save/reopen, processing, distance and orientation analysis, inverse dynamics,
 force-platform/GRF overlays, and data export.</p>
+<p>Reference video: load one or more videos (<code>--video</code>, <em>File &gt; Load Reference Video</em>,
+or videos beside the motion file). In the video pane, <strong>◐ A+B</strong> overlays video B on
+video A (B may be the same file) with opacity, Normal / Difference / Screen / Wipe blending,
+a B sync offset in B's own frames, move / rotate / scale / mirror, 2-point alignment, swap,
+PNG snapshot and frame-exact <strong>⬇ MP4</strong> export. <strong>⌖ DLT3D</strong> loads a vailá
+<code>.dlt3d</code> calibration and projects markers and skeleton onto the video. Superposition
+and video references are saved in <code>.vaila</code> projects.</p>
 <pre><code>uv run mkvis3d gui                       # empty viewer, pick a file in the browser
 uv run mkvis3d gui data/trial.c3d        # load a file immediately
 uv run mkvis3d gui work.vaila            # restore trial, edits and analyses
-uv run mkvis3d gui --port 8765 --no-browser</code></pre>
+uv run mkvis3d gui --port 8765 --no-browser
+uv run mkvis3d gui trial.c3d --video cam1.mp4 --video cam2.mp4</code></pre>
 <table>
   <tr><th>path</th><td>Optional motion file or <code>.vaila</code> project to load immediately</td></tr>
   <tr><th>--port</th><td>Local port (<code>0</code> = choose a free port)</td></tr>
   <tr><th>--no-browser</th><td>Print the URL instead of launching a browser</td></tr>
+  <tr><th>--video</th><td>Reference video to load (repeatable)</td></tr>
 </table>
 
 <h2><code>blender</code></h2>

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
 import numpy as np
 import pytest
+from browser_support import find_blender
 
 from openbiomech.blender_io import export_blender_script, export_bvh, generate_blender_python_script
 from openbiomech.cli import main
@@ -16,6 +16,7 @@ from openbiomech.trial_io import load_trial
 
 FIXTURE_C3D = Path(__file__).parent.parent / "data" / "rec3d_20260826_121305_m.c3d"
 TEMPLATE_PATH = Path(__file__).parent.parent / "skeleton_templates" / "sam3dinov3_mhr70.json"
+BLENDER = find_blender()
 
 
 def test_generate_blender_python_script():
@@ -105,9 +106,7 @@ def test_export_bvh_matches_golden_vaila_bvh_axes(tmp_path):
     assert our_p1 == pytest.approx(golden_p1, abs=1e-4)
 
 
-@pytest.mark.skipif(
-    not shutil.which("blender"), reason="Blender executable not installed in system"
-)
+@pytest.mark.skipif(BLENDER is None, reason="Blender executable not installed in system")
 def test_blender_headless_execution(tmp_path):
     """Run Blender in background mode to verify generated script execution."""
     trial = load_trial(FIXTURE_C3D)
@@ -115,15 +114,13 @@ def test_blender_headless_execution(tmp_path):
     out_file = tmp_path / "blender_test.py"
     export_blender_script(trial, out_file, skeleton_template=template)
 
-    cmd = ["blender", "--background", "--python", str(out_file)]
+    cmd = [str(BLENDER), "--background", "--python", str(out_file)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0
     assert "[OpenBiomech] Import complete!" in proc.stdout
 
 
-@pytest.mark.skipif(
-    not shutil.which("blender"), reason="Blender executable not installed in system"
-)
+@pytest.mark.skipif(BLENDER is None, reason="Blender executable not installed in system")
 def test_blender_native_bvh_import(tmp_path):
     """Run Blender in background mode to verify native BVH import."""
     trial = load_trial(FIXTURE_C3D)
@@ -131,7 +128,7 @@ def test_blender_native_bvh_import(tmp_path):
     export_bvh(trial, out_bvh)
 
     expr = f"import bpy; bpy.ops.import_anim.bvh(filepath=r'{out_bvh}'); print('BVH_OK')"
-    cmd = ["blender", "--background", "--python-expr", expr]
+    cmd = [str(BLENDER), "--background", "--python-expr", expr]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0
     assert "BVH_OK" in proc.stdout
