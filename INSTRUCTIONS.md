@@ -1,41 +1,66 @@
 # mkvis3d (OpenBiomech) — Operational & Developer Guide
 
-*Version: 0.4.3 | Updated: 17 September 2026*
+*Version: see `pyproject.toml` (0.0.5) | Updated: 16 December 2026 | History: [CHANGELOG.md](CHANGELOG.md)*
 *Main Entrypoint: `mkvis3d.py` | Standalone Package: `openbiomech`*
 
 ---
 
 ## 1. Quick Start
 
-### Running the Application
+### Install
 
 ```bash
-# 1. Interactive 3D Web Viewer (Default Browser)
-python mkvis3d.py
-./mkvis3d_launcher.sh
-
-# 2. Open a Motion File Directly (C3D, CSV, or .3d)
-python mkvis3d.py data/rec3d_sample_m.c3d
-
-# 3. Synchronized Multi-Camera Video Playback
-python mkvis3d.py gui trial.c3d --video cam1.mp4 cam2.mp4
-
-# 4. Generate Standalone Offline HTML Viewer
-python mkvis3d.py view trial.c3d --output trial_viewer.html
-
-# 5. Laboratory Coordinate System (LCS) Alignment
-python mkvis3d.py lcs trial.c3d --ap +Z --axial +Y --output aligned.c3d
-
-# 6. Gap Interpolation and Butterworth Low-Pass Filter
-python mkvis3d.py filter trial.c3d --cutoff 6.0 --interp linear --output filtered.c3d
+# Linux / macOS (curl or wget)
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/vaila-multimodaltoolbox/mkvis3d/main/install_mkvis3d.sh)"
+# Windows PowerShell
+irm https://raw.githubusercontent.com/vaila-multimodaltoolbox/mkvis3d/main/install_mkvis3d_win.ps1 | iex
 ```
 
-On Windows, double-click `mkvis3d.bat` or run:
-```powershell
-python mkvis3d.py
+Or `git clone` + `./install_mkvis3d.sh`, or just `uv run mkvis3d.py` in a clone.
+Run the installer again to update; `./uninstall_mkvis3d.sh` removes it. Details
+and options: [README.md](README.md#-install-now).
+
+### Running the application
+
+```bash
+# 1. Interactive 3D web viewer (default browser)
+mkvis3d gui                      # after installing; or: python mkvis3d.py
+./mkvis3d_launcher.sh            # from a clone
+
+# 2. Open a motion file or a complete .vaila project directly
+mkvis3d data/rec3d_20260826_121305_m.c3d
+mkvis3d work.vaila
+
+# 3. Synchronized reference video (repeat --video for several cameras)
+mkvis3d gui trial.c3d --video cam1.mp4 --video cam2.mp4
+#    In the video pane: ◐ A+B superposes a second video, ⌖ DLT3D projects markers onto it.
+
+# 4. Standalone offline HTML viewer
+mkvis3d view trial.c3d --output trial_viewer.html
+
+# 5. Laboratory coordinate system (LCS) alignment
+mkvis3d lcs trial.c3d --ap +Z --axial +Y --output aligned.c3d
+
+# 6. Gap interpolation and Butterworth low-pass filter
+mkvis3d filter trial.c3d --cutoff 6.0 --interp linear --output filtered.c3d
 ```
 
----
+On Windows, double-click `mkvis3d.bat` or use the Start Menu shortcut. In a clone,
+`python mkvis3d.py ...` accepts the same arguments as `mkvis3d ...`.
+
+### Working with several trials and videos
+
+- **Layers:** open several C3D/CSV files at once. Each layer row has **sync**
+  (offset in its own frames), **In/Out** (non-destructive window), **⇤ Align
+  starts** and **⇄ fps** (resample to the active trial's rate). See
+  [docs/MANUAL.md](docs/MANUAL.md#932-synchronize-layers-offset-inout-resampling).
+- **Plots:** velocity and acceleration of the active marker by component, 3D
+  and per plane, with CSV export ([manual 8.2.1](docs/MANUAL.md#821-velocity-and-acceleration-plots)).
+- **Videos:** A+B superposition with MP4 export, and DLT3D projection
+  ([manual 8.4](docs/MANUAL.md#84-synchronized-reference-video)).
+- **Projects:** *File > Save Complete Project (.vaila)* keeps the trial, edits, analyses,
+  layers (with their sync), and the reference videos and superposition
+  ([format](docs/vaila-format.md)).
 
 ## 2. Integration with vailá Ecosystem
 
@@ -87,23 +112,24 @@ The viewer (`openbiomech/viewer.js`) and Python backend (`openbiomech/skeleton.p
 
 ## 4. Keyboard Shortcuts
 
-- `Space`: Play / Pause animation playback
-- `←` / `→`: Step one frame backward / forward
-- `Home` / `End`: Jump to start / end frame
-- `+` / `-`: Increase / decrease marker sphere size
-- `C`: Toggle trajectory trail lines
-- `F`: Focus / center 3D camera
-- `Left Click + Drag`: Orbit 3D perspective
-- `Right Click + Drag`: Pan camera
-- `Scroll Wheel`: Zoom
-- Double-click Splitter: Reset bottom plot panel height to default (170 px)
+The complete table is in [docs/MANUAL.md](docs/MANUAL.md#12-keyboard--mouse-shortcuts)
+and in the viewer (`F1`). The most used:
+
+- `Space`: Play / Pause
+- `←` / `→`: step one frame backward / forward; `Home` / `End`: first / last frame
+- `+` / `-`: marker size; `C`: cycle marker colors; `T`: marker trail; `L`: labels; `B`: bones; `G`: ground grid
+- `X`: show / hide video B in the A+B superposition
+- `Alt + K` / `Alt + L` / `Alt + F`: kinematics, reference system, filtering (`Option` on macOS)
+- `Left Click + Drag`: orbit; `Shift + Drag`: pan; `Scroll Wheel`: zoom
+- Double-click a splitter: reset its size
 
 ---
 
 ## 5. Automated Tests
 
 ```bash
-cd /home/preto/data/mkvis3d
-.venv/bin/pytest tests/test_skeleton_templates.py -v
-.venv/bin/pytest tests/test_application.py tests/test_cli.py tests/test_blender_io.py -v
+uv run pytest -q                                   # full suite
+uv run pytest tests/test_skeleton_templates.py -v
+uv run pytest tests/test_application.py tests/test_cli.py tests/test_blender_io.py -v
+uv run ruff check . && uv run ty check
 ```

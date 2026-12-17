@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import __version__
 from .marker_trial import MarkerTrial
 from .model import Landmark, Segment, landmark_from_trial
 from .trial_io import load_trial
@@ -271,7 +272,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mkvis3d",
         description="mkvis3d / OpenBiomech — motion viewer and reproducible biomechanics.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  mkvis3d gui                          open the viewer, pick a file in the browser\n"
+            "  mkvis3d trial.c3d                    open a file (same as: mkvis3d gui trial.c3d)\n"
+            "  mkvis3d gui trial.c3d --video cam1.mp4 --video cam2.mp4\n"
+            "                                       synchronized reference video, A+B superposition\n"
+            "  mkvis3d gui project.vaila            reopen a complete project\n"
+            "  mkvis3d info trial.c3d               frames, markers, rate\n"
+            "  mkvis3d filter trial.c3d --cutoff 6 -o filtered.c3d\n"
+            "  mkvis3d view trial.c3d               standalone HTML viewer (no server)\n"
+            "\n"
+            "Run 'mkvis3d <command> --help' for the options of one command.\n"
+            "Docs: docs/cli.md, docs/MANUAL.md; update or remove with the install scripts "
+            "(see README)."
+        ),
     )
+    parser.add_argument("--version", action="version", version=f"mkvis3d {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_info = sub.add_parser("info", help="print trial metadata (frames, markers, rate, labels)")
@@ -442,10 +460,11 @@ def main(argv: list[str] | None = None) -> int:
         "install",
         "-h",
         "--help",
+        "--version",
     }
     if raw_args and raw_args[0] not in known_cmds and not raw_args[0].startswith("-"):
         candidate = Path(raw_args[0])
-        if candidate.suffix.lower() in (".c3d", ".csv", ".3d") or candidate.exists():
+        if candidate.suffix.lower() in (".c3d", ".csv", ".3d", ".vaila") or candidate.exists():
             raw_args.insert(0, "gui")
     parser = build_parser()
     args = parser.parse_args(raw_args)

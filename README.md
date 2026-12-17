@@ -4,10 +4,7 @@
 
 **Last updated:** 2026-12-16 | **Full Guide:** [INSTRUCTIONS.md](INSTRUCTIONS.md)
 
-v0.0.5: reference video superposition (◐ A+B: second video over the first, with opacity, Difference/Screen/Wipe blends, per-video offset, manual or two-landmark alignment, swap, PNG and frame-exact MP4 export); DLT3D projection of markers and skeleton onto video (⌖ DLT3D, vailá `.dlt3d`); superposition and video references saved in `.vaila`; `.vaila` opens from the command line; macOS file dialogs for video and Save As; ffmpeg found in Homebrew paths; more robust video streaming (Range requests, H.264 remux of .avi/.mkv/.mov); Option-key shortcuts on macOS; layer time sync for C3D/CSV (per-layer offset in its own frames, non-destructive In/Out window, align starts, resampling to the active trial's rate with gap-preserving linear/cubic interpolation and anti-alias).
-v0.0.5 also: velocity and acceleration plots per component (X, Y, Z), 3D and 2D per plane (XY, XZ, YZ), central differences or GCV spline, with CSV export of the plotted curves and of the full marker derivatives.
-v0.0.4: de Leva whole-body CoM works on MediaPipe Pose 33 (and other whole-body templates, not only ≥70); virtual marker label shortened to `CoM`; multi-C3D layer skeleton select/style improvements.
-v0.0.3: Sample Trials submenu (inline) includes Soccer Field Reference; Open File accepts multiple C3D/CSV/.3d (first active, rest layers); GUI hardening (label XSS escape, session auth on sample/field APIs, no client save path / local_path).
+**New in 0.0.5:** compare two videos with ◐ A+B (opacity, Difference/Screen/Wipe, alignment, MP4 export) and project markers onto a video with ⌖ DLT3D; synchronize C3D/CSV layers (per-layer offset, In/Out window, resampling to one frame rate); velocity and acceleration plots per component, 3D and per plane; macOS file dialogs; one-line installers. Full history: [CHANGELOG.md](CHANGELOG.md).
 
 <div align="center">
   <table>
@@ -36,13 +33,71 @@ v0.0.3: Sample Trials submenu (inline) includes Soccer Field Reference; Open Fil
 
 ## ⚡ Install Now
 
+Pick one. All of them install into your user folder, need no administrator
+rights, and use **[uv](https://docs.astral.sh/uv/)** (installed for you if
+missing). Run the same command again to update.
+
+**🐧 Linux and 🍎 macOS — one line** (`curl` or `wget`):
+
 ```bash
-git clone https://github.com/vaila-multimodaltoolbox/mkvis3d
-cd mkvis3d
-uv run mkvis3d.py
+# with curl
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/vaila-multimodaltoolbox/mkvis3d/main/install_mkvis3d.sh)"
+
+# with wget
+/bin/bash -c "$(wget -qO- https://raw.githubusercontent.com/vaila-multimodaltoolbox/mkvis3d/main/install_mkvis3d.sh)"
 ```
 
-See [INSTRUCTIONS.md](INSTRUCTIONS.md) for complete operational guides, CLI commands, and integration with **vailá**.
+**🪟 Windows — PowerShell**:
+
+```powershell
+irm https://raw.githubusercontent.com/vaila-multimodaltoolbox/mkvis3d/main/install_mkvis3d_win.ps1 | iex
+```
+
+Then start it from any terminal (open a new one the first time), or from the
+Start Menu (Windows), the applications menu (Linux) or `~/Applications/mkvis3d.app` (macOS):
+
+```bash
+mkvis3d gui                 # open the viewer
+mkvis3d gui trial.c3d       # open a file
+mkvis3d --help              # all commands
+```
+
+> Use the `/bin/bash -c "$(...)"` form, **not** `... | bash`: piping the script
+> into `bash` takes over the keyboard, so the installer cannot ask where to install.
+
+**Other ways**
+
+```bash
+# git clone + the local installer (identical result, easy to inspect first)
+git clone https://github.com/vaila-multimodaltoolbox/mkvis3d
+cd mkvis3d
+./install_mkvis3d.sh                    # Windows: .\install_mkvis3d_win.ps1
+
+# only uv, no launcher or menu entry
+git clone https://github.com/vaila-multimodaltoolbox/mkvis3d && cd mkvis3d
+uv run mkvis3d.py
+
+# uv tool: a global `mkvis3d` command without keeping a clone
+uv tool install git+https://github.com/vaila-multimodaltoolbox/mkvis3d
+```
+
+Installer options (see `./install_mkvis3d.sh --help`): `--dir PATH` (default
+`./mkvis3d`), `--profile` (`~/mkvis3d`), `--ref BRANCH_OR_TAG` (default `main`),
+`--dry-run` (show what would happen and change nothing), `--no-launcher`,
+`--dev` (also install pytest/ruff/ty), `-y` (no questions). On Windows use
+`-Dir`, `-UserProfile`, `-Ref`, `-DryRun`, `-NoLauncher`, `-Dev`, `-Yes`; through
+`irm | iex` set `MKVIS3D_DIR`, `MKVIS3D_REF`, `MKVIS3D_YES=1` or
+`MKVIS3D_DRY_RUN=1` instead.
+
+**Uninstall:** `./uninstall_mkvis3d.sh` (or `uninstall_mkvis3d_win.ps1`)
+removes the command and the menu entry and keeps your folder; add `--purge`
+(`-Purge`) to delete it too.
+
+**Optional:** `ffmpeg` converts reference videos the browser cannot play and
+exports the A+B superposition (`brew install ffmpeg`, `sudo apt install ffmpeg`,
+`winget install Gyan.FFmpeg`). Any recent Chrome, Chromium or Firefox works.
+
+See [INSTRUCTIONS.md](INSTRUCTIONS.md) for operational guides and integration with **vailá**.
 
 ## Introduction
 
@@ -55,8 +110,18 @@ motion viewer plus the underlying biomechanics math — rigid-body
 registration, filtering, ISB joint kinematics, body segment parameters, gait
 events, and inverse dynamics with force plates.
 
+### What you can do with it
+
+- Open C3D, CSV and `.3d` motion files (or several at once as layers) and orbit, play and scrub them.
+- Edit trajectories (gap fill, filters, virtual points) and export C3D with the analog data preserved.
+- Measure distances and angles; compute segment bases, Euler/Cardan angles and inverse dynamics with force plates.
+- Plot position, velocity and acceleration (components, 3D, per plane) and export them to CSV.
+- Play a synchronized reference video, superpose two videos, and project markers onto a video with a DLT3D calibration.
+- Synchronize layers recorded at different frame rates and save everything in an open `.vaila` project.
+
 ## Table of Contents
 
+- [Install Now](#-install-now)
 - [Introduction](#introduction)
 - [Relationship to _vailá_](#relationship-to-vailá)
 - [Current Status](#current-status)
@@ -64,6 +129,8 @@ events, and inverse dynamics with force plates.
 - [Installation and Setup](#installation-and-setup)
 - [Running mkvis3d](#running-mkvis3d)
 - [Building Standalone Executables](#building-standalone-executables)
+- [Updating and removing](#updating-and-removing)
+- [Troubleshooting](#troubleshooting)
 - [Automated Testing](#automated-testing)
 - [Data](#data)
 - [Documentation](#documentation)
@@ -119,6 +186,8 @@ mkvis3d
 ├── CLAUDE.md / AGENTS.md / GEMINI.md   # AI assistant instructions (current phase, conventions)
 ├── .ai-memory/                          # Git-backed cross-harness memory (PROTOCOL.md, HANDOFF.md)
 ├── docs/                                # Project docs (this hub, CLI reference, target architecture)
+├── install_mkvis3d.sh / _win.ps1        # One-line installers (Linux+macOS / Windows); uninstall_mkvis3d* remove them
+├── CHANGELOG.md                         # Version history
 ├── mkvis3d.py                           # Main entry point (CLI + GUI; self-bootstraps into .venv)
 ├── run_app.py                           # Thin compatibility wrapper around mkvis3d.py
 ├── mkvis3d.bat / .command / _launcher.sh  # Double-clickable OS launchers
@@ -148,6 +217,9 @@ conventions), [AGENTS.md](AGENTS.md) (memory protocol, harness-agnostic).
 
 ## Installation and Setup
 
+The quickest route is [Install Now](#-install-now). This section covers the
+manual route and what the installers do.
+
 ### ⚡ Engine: Powered by _uv_
 
 mkvis3d uses **[uv](https://github.com/astral-sh/uv)**, an extremely fast
@@ -162,11 +234,19 @@ curl -LsSf https://astral.sh/uv/install.sh | sh        # Linux / macOS
 # Windows PowerShell:
 # irm https://astral.sh/uv/install.ps1 | iex
 
-git clone https://github.com/paulopreto/mkvis3d
+git clone https://github.com/vaila-multimodaltoolbox/mkvis3d
 cd mkvis3d
 uv sync            # creates .venv, installs numpy/scipy/pandas/ezc3d + dev tools
 uv run mkvis3d gui
 ```
+
+What `install_mkvis3d.sh` / `install_mkvis3d_win.ps1` add on top of that:
+check `git`; install `uv` when missing; clone (or `git pull --ff-only` an
+existing clone, never over local changes); `uv sync --no-dev`; create the
+`mkvis3d` command (`~/.local/bin/mkvis3d`, or `mkvis3d.cmd` on Windows) and
+a menu entry; and tell you about optional tools. The install location is
+recorded in `~/.config/mkvis3d/install.env` (`%APPDATA%\mkvis3d` on Windows) so
+the uninstaller removes exactly what was created.
 
 ### Double-click launchers
 
@@ -225,12 +305,26 @@ the camera and projects the markers and skeleton onto the video. ffmpeg is
 found on `PATH` or in Homebrew/MacPorts locations (`brew install ffmpeg` on
 macOS).
 
+**Synchronize layers (C3D/CSV).** Each layer row has **sync** (offset in its
+own frames, so trials with different frame rates line up on a common event),
+**In/Out** (a non-destructive window; the active layer's window limits
+playback), **⇤ Align starts**, and **⇄ fps**, which resamples a layer to the
+active trial's frame rate (linear or cubic, optional anti-alias; gaps are never
+bridged). All of it is saved in the `.vaila` project.
+
+**Velocity and acceleration.** Plot 1/2 can show the active marker's velocity
+or acceleration as X, Y, Z components, 3D magnitude, or 2D magnitude in the XY,
+XZ and YZ planes, by central differences or a smoothing spline. **CSV** exports
+the plotted curves; **📊 Derivs CSV** exports position, velocity and
+acceleration of the marker.
+
 ### CLI
 
 ```bash
 uv run mkvis3d info data/rec3d_20260826_121305_m.c3d
 uv run mkvis3d view data/trial.c3d --output trial_viewer.html
 uv run mkvis3d filter data/trial.c3d --smooth butterworth --cutoff 6.0 --output trial_filtered.csv
+uv run mkvis3d --version
 uv run mkvis3d dynamics demo_trial.json --output dynamics.csv
 ```
 
@@ -313,6 +407,27 @@ every `v*` tag, uploading `mkvis3d-linux-x86_64`,
 
 ---
 
+## Updating and removing
+
+- **Update:** run the install command again, or `git pull` inside the folder
+  and then `uv sync`. Local changes are never overwritten.
+- **Another version:** `./install_mkvis3d.sh --ref TAG_OR_BRANCH` installs that version.
+- **Remove:** `./uninstall_mkvis3d.sh` (add `--purge` to delete the folder).
+
+## Troubleshooting
+
+- **`mkvis3d: command not found`** — open a new terminal; if it persists, add
+  `~/.local/bin` to your `PATH` (the installer prints the exact line).
+- **A video does not play** — check `ffmpeg -version`; mkvis3d converts
+  videos the browser cannot play once, to `*_compress.mp4` beside the original.
+- **macOS asks for permission when choosing a file** — allow *Automation* for
+  your terminal in System Settings > Privacy & Security.
+- **The browser did not open** — run `mkvis3d gui --no-browser` and open the
+  printed address (it contains a session token).
+- **Behind a proxy or offline** — clone on a connected machine, then run
+  `./install_mkvis3d.sh` inside the clone; `uv sync` needs access to PyPI
+  (or a configured mirror).
+
 ## Automated Testing
 
 ```bash
@@ -327,7 +442,11 @@ The suite covers native C3D parsing against the `ezc3d` oracle and the
 golden CSV fixture, every `biomech_math`/`model`/`inverse_dynamics` module
 against synthetic ground truth, CLI subcommands, Blender/BVH export, and (as
 `browser`-marked tests) the GUI viewer across Chrome/Chromium/Firefox via
-Selenium.
+Selenium. Viewer features are also checked in a real browser through
+scripts in `tests/*.mjs` (they need `node` and Chrome, plus Firefox for the
+cross-browser run, and are skipped when those are missing). The installers
+are covered by `tests/test_install_scripts.py` (syntax, `--dry-run`, and a
+real install into a temporary folder).
 
 ---
 
