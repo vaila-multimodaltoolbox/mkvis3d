@@ -50,6 +50,7 @@
 - [8. Workspace Visualization & Multi-Window Navigation](#8-workspace-visualization--multi-window-navigation)
   - [8.1 3D Camera Controls & Navigation](#81-3d-camera-controls--navigation)
   - [8.2 Fast 3D Viewport Refresh](#82-fast-3d-viewport-refresh)
+  - [8.2.1 Velocity and Acceleration Plots](#821-velocity-and-acceleration-plots)
   - [8.3 Mosaic Layouts, Splitters & Multi-Monitor Popouts](#83-mosaic-layouts-splitters--multi-monitor-popouts)
   - [8.4 Synchronized Reference Video](#84-synchronized-reference-video)
   - [8.5 Custom Marker Appearance (viewc3d Parity)](#85-custom-marker-appearance-viewc3d-parity)

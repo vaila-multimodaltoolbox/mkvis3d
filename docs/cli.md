@@ -18,6 +18,15 @@ accept `--rate` (Hz, default `100.0`) and `--units` (`m`/`cm`/`mm`, default
 `m`) for **CSV/.3d** input — a C3D file's own header/`POINT:UNITS`
 metadata is used instead and these two flags are ignored for it.
 
+Global options: `mkvis3d --version` prints the version, `mkvis3d --help` lists
+the commands with examples, and `mkvis3d <command> --help` shows one command's
+options. A file path as the first argument opens it in the viewer
+(`mkvis3d trial.c3d` = `mkvis3d gui trial.c3d`; `.vaila` projects too).
+
+To install, update or remove mkvis3d, see the one-line installers in
+[../README.md](../README.md#-install-now) (`install_mkvis3d.sh`,
+`install_mkvis3d_win.ps1`, and the matching uninstall scripts).
+
 ## `info`
 
 Print trial metadata: frame count, marker count, sampling rate, marker
@@ -205,6 +214,8 @@ uv run mkvis3d install --applications
 | `--applications` | Copy `mkvis3d.app` directly into `/Applications` (macOS only) |
 
 On macOS, clears Apple Gatekeeper quarantine (`xattr -cr`) on `mkvis3d.app` and displays first-run security instructions. On Linux, sets up the desktop launcher.
+
+This command is for the PyInstaller build (`dist/mkvis3d.app`). To install from source use `install_mkvis3d.sh` / `install_mkvis3d_win.ps1`, which also create the `mkvis3d` command.
 
 ---
 

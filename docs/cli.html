@@ -50,6 +50,13 @@ per-marker CSV) trial files. <code>info</code>, <code>segment</code>, <code>view
 <strong>CSV/.3d</strong> input — a C3D file's own header metadata is used instead and
 these two flags are ignored for it.</p>
 
+<p>Global options: <code>mkvis3d --version</code> prints the version, <code>mkvis3d --help</code>
+lists the commands with examples, and <code>mkvis3d &lt;command&gt; --help</code> shows one command's options.
+A file path as the first argument opens it in the viewer (<code>mkvis3d trial.c3d</code> =
+<code>mkvis3d gui trial.c3d</code>; <code>.vaila</code> projects too). To install, update or remove mkvis3d,
+see the one-line installers in <a href="../README.md#-install-now">../README.md</a>
+(<code>install_mkvis3d.sh</code>, <code>install_mkvis3d_win.ps1</code> and the uninstall scripts).</p>
+
 <h2><code>info</code></h2>
 <p>Print trial metadata: frame count, marker count, sampling rate, marker labels.</p>
 <pre><code>uv run mkvis3d info data/rec3d_20260826_121305_m.c3d</code></pre>
@@ -158,6 +165,13 @@ uv run mkvis3d lcs data/trial.c3d --ap +Y --axial +Z --output trial_lcs.html   #
   <tr><th>--window</th><td>Window size for median/moving-average/Hampel (default <code>5</code>)</td></tr>
   <tr><th>--output, -o</th><td>Output file path (required)</td></tr>
 </table>
+
+<h2><code>install</code></h2>
+<p>Configure the application launcher and OS permissions / Gatekeeper for the PyInstaller build.</p>
+<pre><code>uv run mkvis3d install
+uv run mkvis3d install --applications   # macOS: copy to /Applications</code></pre>
+<p>On macOS it clears the Gatekeeper quarantine (<code>xattr -cr</code>) on <code>mkvis3d.app</code>; on Linux it sets up
+the desktop launcher. To install from source use <code>install_mkvis3d.sh</code> / <code>install_mkvis3d_win.ps1</code>.</p>
 
 <hr>
 <p class="lead">See <a href="architecture.html">architecture.html</a> for the math

@@ -9,8 +9,9 @@ Documentation hub for the project. Start here.
 | Open `.vaila` project format (trial, processing state, analog data, analyses and provenance) | [vaila-format.md](vaila-format.md) | — |
 | Target architecture (long-term Rust workspace + biomechanics math reference) | [architecture.md](architecture.md) | [architecture.html](architecture.html) |
 
-For install steps, current implementation status, and citation info, see the
-project **[README.md](../README.md)**. For AI-assistant conventions and the
+For install steps (one-line `curl`/`wget`/`irm` installers, `git clone`, `uv`),
+current implementation status, and citation info, see the project
+**[README.md](../README.md)**; version history is in **[CHANGELOG.md](../CHANGELOG.md)**. For AI-assistant conventions and the
 current phase (Python prototype vs. the Rust target), see
 **[CLAUDE.md](../CLAUDE.md)**.
 
