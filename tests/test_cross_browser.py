@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
+from browser_support import find_chrome, find_firefox
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options as ChromeOptions
 from selenium.webdriver.common.action_chains import ActionChains
@@ -29,8 +30,14 @@ def get_browser_driver(browser_name):
     print(f"Launching {browser_name}...")
     print("==========================================")
     if browser_name == "google-chrome":
+        chrome = find_chrome()
+        if chrome is None:
+            pytest.skip("Google Chrome not installed")
+        # Off Linux, never let Selenium Manager download a driver implicitly.
+        if not sys.platform.startswith("linux") and shutil.which("chromedriver") is None:
+            pytest.skip("chromedriver not on PATH")
         opts = ChromeOptions()
-        opts.binary_location = "/bin/google-chrome"
+        opts.binary_location = chrome
         opts.add_argument("--headless=new")
         opts.add_argument("--no-sandbox")
         opts.add_argument("--disable-gpu")
@@ -42,6 +49,10 @@ def get_browser_driver(browser_name):
 
     elif browser_name == "chromium":
         chromium = shutil.which("chromium") or "/snap/bin/chromium"
+        if not Path(chromium).is_file():
+            pytest.skip("Chromium not installed")
+        if not sys.platform.startswith("linux") and shutil.which("chromedriver") is None:
+            pytest.skip("chromedriver not on PATH")
         port = find_free_port()
         tmpdir = tempfile.mkdtemp(prefix="chromium-snap-")
         proc = subprocess.Popen(
@@ -77,7 +88,10 @@ def get_browser_driver(browser_name):
         opts.add_argument("-headless")
         opts.add_argument("--width=1440")
         opts.add_argument("--height=1050")
-        service = FirefoxService(executable_path="/snap/bin/geckodriver")
+        geckodriver = shutil.which("geckodriver") or "/snap/bin/geckodriver"
+        if find_firefox() is None or not Path(geckodriver).is_file():
+            pytest.skip("Firefox or geckodriver not installed")
+        service = FirefoxService(executable_path=geckodriver)
         driver = webdriver.Firefox(service=service, options=opts)
         return driver, lambda: driver.quit()
 

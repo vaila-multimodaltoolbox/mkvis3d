@@ -1,9 +1,11 @@
 # mkvis3d — OpenBiomech
 
-**Package version:** `0.0.4` (see `[project].version` in `pyproject.toml`). **Python:** 3.12.x (pinned in-repo for `uv`).
+**Package version:** `0.0.5` (see `[project].version` in `pyproject.toml`). **Python:** 3.12.x (pinned in-repo for `uv`).
 
-**Last updated:** 2026-11-11 | **Full Guide:** [INSTRUCTIONS.md](INSTRUCTIONS.md)
+**Last updated:** 2026-12-16 | **Full Guide:** [INSTRUCTIONS.md](INSTRUCTIONS.md)
 
+v0.0.5: reference video superposition (◐ A+B: second video over the first, with opacity, Difference/Screen/Wipe blends, per-video offset, manual or two-landmark alignment, swap, PNG and frame-exact MP4 export); DLT3D projection of markers and skeleton onto video (⌖ DLT3D, vailá `.dlt3d`); superposition and video references saved in `.vaila`; `.vaila` opens from the command line; macOS file dialogs for video and Save As; ffmpeg found in Homebrew paths; more robust video streaming (Range requests, H.264 remux of .avi/.mkv/.mov); Option-key shortcuts on macOS; layer time sync for C3D/CSV (per-layer offset in its own frames, non-destructive In/Out window, align starts, resampling to the active trial's rate with gap-preserving linear/cubic interpolation and anti-alias).
+v0.0.5 also: velocity and acceleration plots per component (X, Y, Z), 3D and 2D per plane (XY, XZ, YZ), central differences or GCV spline, with CSV export of the plotted curves and of the full marker derivatives.
 v0.0.4: de Leva whole-body CoM works on MediaPipe Pose 33 (and other whole-body templates, not only ≥70); virtual marker label shortened to `CoM`; multi-C3D layer skeleton select/style improvements.
 v0.0.3: Sample Trials submenu (inline) includes Soccer Field Reference; Open File accepts multiple C3D/CSV/.3d (first active, rest layers); GUI hardening (label XSS escape, session auth on sample/field APIs, no client save path / local_path).
 
@@ -209,6 +211,19 @@ The other layers are read-only overlays, synchronized by time to the active
 trial. *File > Sample Trials > Soccer Field Reference (kiki49)* adds the 49
 real-world pitch keypoints (metres, origin at the centre spot, z up), the same
 world frame as vailá freekiki DLT calibrations and rec3d output.
+
+**Reference video, superposition and DLT3D overlay.** *File > Load Reference
+Video* (or `--video PATH`, or a video beside the motion file) plays a video in
+lock-step with the trial; non-browser codecs and containers are converted once
+with ffmpeg to `*_compress.mp4`. In the video pane, **◐ A+B** draws a second
+video (B, which may be the same file) over it with adjustable opacity and
+*Normal*, *Difference*, *Screen* or *Wipe* blending, a per-video frame offset,
+manual or two-landmark alignment (move, scale, rotate, mirror), A/B swap, a PNG
+snapshot, and a frame-exact **MP4 export** (`*_superposed.mp4`) to replay the
+comparison as a single video. **⌖ DLT3D** loads a vailá `.dlt3d` calibration of
+the camera and projects the markers and skeleton onto the video. ffmpeg is
+found on `PATH` or in Homebrew/MacPorts locations (`brew install ffmpeg` on
+macOS).
 
 ### CLI
 

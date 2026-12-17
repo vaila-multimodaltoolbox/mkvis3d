@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Thread
 
 import pytest
+from browser_support import chrome_headless_args, find_chrome
 
 from openbiomech.trial_io import load_trial
 from openbiomech.viewer import create_server, trial_payload
@@ -16,8 +17,8 @@ from openbiomech.viewer import create_server, trial_payload
 @pytest.mark.browser
 def test_video_sync_and_multicamera_live(tmp_path):
     node = shutil.which("node")
-    chrome = shutil.which("google-chrome") or "/opt/google/chrome/chrome"
-    if not node or not Path(chrome).exists():
+    chrome = find_chrome()
+    if not node or not chrome:
         pytest.skip("node or chrome not installed")
 
     video_dir = Path("/home/preto/data/dev_editc3d_apagar/c3d")
@@ -32,18 +33,7 @@ def test_video_sync_and_multicamera_live(tmp_path):
     proc = subprocess.Popen(
         [
             chrome,
-            "--headless",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--user-data-dir={tmp_path / 'chrome'}",
-            f"--remote-debugging-port={cdp_port}",
-            "--noerrdialogs",
-            "--ozone-platform=headless",
-            "--ozone-override-screen-size=1440,1050",
-            "--use-angle=swiftshader-webgl",
-            "--autoplay-policy=no-user-gesture-required",
+            *chrome_headless_args(tmp_path / "chrome", cdp_port, autoplay=True),
             "about:blank",
         ],
         stdout=subprocess.DEVNULL,

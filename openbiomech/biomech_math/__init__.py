@@ -1,3 +1,4 @@
+from .derivatives import DERIVATIVE_METHODS, marker_derivatives
 from .filtering import (
     butterworth_filter,
     gap_fill,
@@ -28,6 +29,8 @@ from .rotations import (
 from .splines import SmoothingSpline, fit_smoothing_spline, smooth_derivatives
 
 __all__ = [
+    "DERIVATIVE_METHODS",
+    "marker_derivatives",
     "LCS_PRESETS",
     "compute_lcs_matrix",
     "transform_trial_lcs",

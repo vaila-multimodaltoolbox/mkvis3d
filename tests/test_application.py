@@ -100,7 +100,7 @@ def test_viewer_header_shows_package_version():
     assert 'id="app-version"' in html
     assert f">v{__version__}<" in html
     assert f"<title>mkvis3d v{__version__}" in html
-    assert __version__ == "0.0.4"
+    assert __version__ == "0.0.5"
 
 
 def test_gui_rejects_client_local_path_and_unauthed_example(tmp_path):
@@ -716,9 +716,11 @@ def test_browser_smoke_automated(tmp_path):
     import time
     import urllib.request
 
+    from browser_support import chrome_headless_args, find_chrome
+
     node = shutil.which("node")
-    chrome = shutil.which("google-chrome") or "/opt/google/chrome/chrome"
-    if not node or not Path(chrome).exists():
+    chrome = find_chrome()
+    if not node or not chrome:
         pytest.skip("node or chrome not installed")
 
     with socket.socket() as s:
@@ -726,21 +728,7 @@ def test_browser_smoke_automated(tmp_path):
         cdp_port = s.getsockname()[1]
 
     proc = subprocess.Popen(
-        [
-            chrome,
-            "--headless",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--user-data-dir={tmp_path / 'chrome'}",
-            f"--remote-debugging-port={cdp_port}",
-            "--noerrdialogs",
-            "--ozone-platform=headless",
-            "--ozone-override-screen-size=1440,1050",
-            "--use-angle=swiftshader-webgl",
-            "about:blank",
-        ],
+        [chrome, *chrome_headless_args(tmp_path / "chrome", cdp_port), "about:blank"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -787,3 +775,123 @@ def test_browser_smoke_automated(tmp_path):
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+def test_pick_local_video_path_uses_macos_dialog(tmp_path, monkeypatch):
+    from openbiomech.video_compat import NativeDialogError
+
+    video = tmp_path / "cam one.MP4"
+    video.write_bytes(b"x")
+    calls = []
+
+    class Proc:
+        def __init__(self, returncode, stdout, stderr=""):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    def fake_which(name, path=None):
+        return "/usr/bin/osascript" if name == "osascript" else None
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return Proc(0, f"{video}\n")
+
+    monkeypatch.setattr("openbiomech.video_compat.sys.platform", "darwin")
+    monkeypatch.setattr("openbiomech.video_compat.shutil.which", fake_which)
+    monkeypatch.setattr("openbiomech.video_compat.subprocess.run", fake_run)
+    assert pick_local_video_path(tmp_path) == video.resolve()
+    cmd = calls[0]
+    assert cmd[:3] == ["/usr/bin/osascript", "-e", "activate"]
+    script = cmd[-1]
+    assert script.startswith("POSIX path of (choose file ")
+    assert 'with prompt "Load Reference Video"' in script
+    assert 'of type {"mp4", "mov", "mkv", "avi", "webm", "m4v"}' in script
+    assert f'default location (POSIX file "{tmp_path}")' in script
+
+    # User cancel (-128) is a quiet None; a TCC denial (-1743) is a real error.
+    monkeypatch.setattr(
+        "openbiomech.video_compat.subprocess.run",
+        lambda cmd, **kw: Proc(1, "", "execution error: User canceled. (-128)"),
+    )
+    assert pick_local_video_path(tmp_path) is None
+    monkeypatch.setattr(
+        "openbiomech.video_compat.subprocess.run",
+        lambda cmd, **kw: Proc(1, "", "Not authorized to send Apple events. (-1743)"),
+    )
+    with pytest.raises(NativeDialogError, match="Automation"):
+        pick_local_video_path(tmp_path)
+
+
+def test_pick_save_path_uses_macos_dialog_and_escapes(tmp_path, monkeypatch):
+    calls = []
+
+    class Proc:
+        returncode = 0
+        stderr = ""
+
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return Proc(f"{tmp_path / 'out.c3d'}\n")
+
+    monkeypatch.setattr("openbiomech.video_compat.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "openbiomech.video_compat.shutil.which",
+        lambda name, path=None: "/usr/bin/osascript" if name == "osascript" else None,
+    )
+    monkeypatch.setattr("openbiomech.video_compat.subprocess.run", fake_run)
+    chosen = pick_save_path(tmp_path / 'say "hi".c3d', title="Save As — C3D")
+    assert chosen == tmp_path / "out.c3d"
+    script = calls[0][-1]
+    assert script.startswith("POSIX path of (choose file name ")
+    assert 'default name "say \\"hi\\".c3d"' in script
+
+
+def test_parse_byte_range_variants():
+    from openbiomech.viewer import parse_byte_range
+
+    assert parse_byte_range(None, 1000) is None
+    assert parse_byte_range("bytes=0-1", 1000) == (0, 1)
+    assert parse_byte_range("bytes=10-", 1000) == (10, 999)
+    assert parse_byte_range("bytes=990-5000", 1000) == (990, 999)
+    assert parse_byte_range("bytes=-100", 1000) == (900, 999)  # suffix range
+    assert parse_byte_range("bytes=-5000", 1000) == (0, 999)
+    assert parse_byte_range("bytes=0-1,5-9", 1000) is None  # multi-range -> 200
+    assert parse_byte_range("bytes=abc", 1000) is None
+    assert parse_byte_range("bytes=1000-", 1000) == "unsatisfiable"
+    assert parse_byte_range("bytes=5-2", 1000) == "unsatisfiable"
+    assert parse_byte_range("bytes=-0", 1000) == "unsatisfiable"
+
+
+def test_companion_videos_match_uppercase_suffix_and_serve_suffix_range(tmp_path):
+    (tmp_path / "SUB01.MP4").write_bytes(b"0123456789")
+    (tmp_path / "notes.txt").write_text("x")
+    server, url = create_server(0, source_dir=tmp_path)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+    try:
+        auth = {"Authorization": f"Bearer {url.split('#')[1]}"}
+        connection.request("GET", "/api/companion_videos", headers=auth)
+        listed = json.loads(connection.getresponse().read())["videos"]
+        assert [v["name"] for v in listed] == ["SUB01.MP4"]
+
+        connection.request("GET", "/api/video?name=SUB01.MP4", headers={"Range": "bytes=-3"})
+        response = connection.getresponse()
+        assert response.status == 206
+        assert response.getheader("Content-Range") == "bytes 7-9/10"
+        assert response.getheader("Content-Type") == "video/mp4"
+        assert response.read() == b"789"
+
+        connection.request("GET", "/api/video?name=SUB01.MP4", headers={"Range": "bytes=50-"})
+        response = connection.getresponse()
+        assert response.status == 416
+        response.read()
+    finally:
+        connection.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

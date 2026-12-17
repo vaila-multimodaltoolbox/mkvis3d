@@ -7,18 +7,21 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import secrets
 import sys
 import tempfile
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import numpy as np
 
 from .analysis_io import run_dynamics
+from .biomech_math.derivatives import marker_derivatives
 from .biomech_math.lcs import transform_trial_monocular_to_standard
+from .biomech_math.resample import resample_trajectories
 from .c3d_io import c3d_bytes
 from .csv_io import write_all_trajectories_csv
 from .kinematic_analysis import (
@@ -41,7 +44,9 @@ from .video_compat import (
     ffmpeg_suggestion,
     pick_local_video_path,
     pick_save_path,
+    probe_video,
 )
+from .video_superpose import Superposition, default_output_path, export_superposition
 
 # GET APIs that mutate session state or expose the loaded trial require the
 # same Bearer token as POSTs. Static assets and <video> byte-range streaming
@@ -136,6 +141,66 @@ def field_reference_payload() -> dict:
         residuals=np.zeros(xyz.shape[:2]),
     )
     return trial_payload(trial, "soccerfield_kiki49")
+
+
+def marker_derivatives_payload(body: object) -> dict:
+    """Derivative columns for one marker: ``{xyz, rate_hz, method}`` -> ``{columns}``.
+
+    ``xyz`` is ``(n, 3)`` with ``null`` for missing samples; missing results are ``null``.
+    """
+    if not isinstance(body, dict):
+        raise ValueError("derivatives expects a JSON object with 'xyz' and 'rate_hz'")
+    xyz = np.asarray(body.get("xyz"), dtype=np.float64)
+    columns = marker_derivatives(
+        xyz,
+        float(body.get("rate_hz", 0.0)),
+        method=str(body.get("method") or "central"),
+    )
+    return {
+        "method": str(body.get("method") or "central"),
+        "columns": {
+            key: [None if not np.isfinite(v) else float(v) for v in col]
+            for key, col in columns.items()
+        },
+    }
+
+
+def resample_trial_payload(body: object) -> dict:
+    """Resample a browser trial payload ``{trial, rate_hz, kind, antialias}``.
+
+    Markers only: analog channels and force plates are dropped (with a warning),
+    because their samples are tied to the source frames. The result is named
+    ``<stem>_<rate>hz<suffix>`` so it never reuses the source file's C3D template.
+    """
+    if not isinstance(body, dict) or not isinstance(body.get("trial"), dict):
+        raise ValueError("resample expects a JSON object with 'trial' and 'rate_hz'")
+    source_payload = body["trial"]
+    source = trial_from_payload(source_payload)
+    rate_out = float(body.get("rate_hz", 0.0))
+    kind = str(body.get("kind") or "linear")
+    antialias = body.get("antialias", True) is not False
+    result = resample_trajectories(
+        source.xyz, source.rate_hz, rate_out, kind=kind, antialias=antialias
+    )
+    warnings = list(result.warnings)
+    if source.analog_labels or source_payload.get("force_plates"):
+        warnings.append(
+            "Analog channels and force plates are not resampled; the result keeps markers only."
+        )
+    name = Path(str(source_payload.get("name") or "trial")).name
+    out_name = f"{Path(name).stem}_{round(rate_out, 3):g}hz{Path(name).suffix}"
+    visible = np.isfinite(result.xyz).all(axis=2)
+    resampled = MarkerTrial(
+        labels=source.labels,
+        rate_hz=result.rate_hz,
+        xyz=result.xyz,
+        residuals=np.where(visible, 0.0, np.nan),
+    )
+    return {
+        "trial": trial_payload(resampled, out_name),
+        "source_rate_hz": source.rate_hz,
+        "warnings": warnings,
+    }
 
 
 def trial_from_payload(payload: dict) -> MarkerTrial:
@@ -292,6 +357,71 @@ def render_viewer(
     )
 
 
+VIDEO_SUFFIXES = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
+_VIDEO_MIME = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".ogv": "video/ogg",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+}
+
+
+def video_url(path: Path) -> str:
+    """``/api/video`` URL for *path*; the mtime query busts the browser cache on rewrite."""
+    try:
+        version = path.stat().st_mtime_ns
+    except OSError:
+        version = 0
+    return f"/api/video?name={quote(path.name, safe='')}&v={version}"
+
+
+def playable_video_body(playable: Path, original_name: str, info: dict) -> dict:
+    """JSON body describing a browser-playable reference video."""
+    return {
+        "name": playable.name,
+        "original_name": original_name,
+        "path": str(playable),
+        "url": video_url(playable),
+        "transcoded": bool(info.get("transcoded")),
+        "codec_name": info.get("codec_name"),
+        "codec_tag_string": info.get("codec_tag_string"),
+        "fps": info.get("fps"),
+        "width": info.get("width"),
+        "height": info.get("height"),
+        "duration": info.get("duration"),
+        "suggestion": ffmpeg_suggestion(original_name),
+    }
+
+
+def parse_byte_range(header: str | None, size: int) -> tuple[int, int] | None | str:
+    """Single ``bytes=`` range -> inclusive ``(start, end)``.
+
+    Returns None to serve the whole file (no/unsupported header, multi-range)
+    and ``"unsatisfiable"`` for a range outside the file (HTTP 416).
+    """
+    if not header:
+        return None
+    match = re.fullmatch(r"\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*", header)
+    if match is None:
+        return None
+    first, last = match.groups()
+    if not first and not last:
+        return None
+    if not first:  # suffix range: last N bytes
+        suffix = int(last)
+        if suffix == 0 or size == 0:
+            return "unsatisfiable"
+        return max(0, size - suffix), size - 1
+    start = int(first)
+    end = int(last) if last else size - 1
+    if start >= size or start > end:
+        return "unsatisfiable"
+    return start, min(end, size - 1)
+
+
 def export_viewer(trial: MarkerTrial, name: str, output: Path) -> None:
     html = render_viewer(trial_payload(trial, name))
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -411,15 +541,29 @@ def create_server(
                 seen: set[str] = set()
                 for name, path in list(video_registry.items()):
                     if path.is_file() and name not in seen:
-                        videos.append({"name": name, "size": path.stat().st_size})
+                        videos.append(
+                            {"name": name, "size": path.stat().st_size, "path": str(path)}
+                        )
                         seen.add(name)
                 if source_dir and source_dir.is_dir():
-                    for ext in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"):
-                        for f in sorted(source_dir.glob(f"*{ext}")):
-                            if f.name not in seen:
-                                video_registry[f.name] = f.resolve()
-                                videos.append({"name": f.name, "size": f.stat().st_size})
-                                seen.add(f.name)
+                    # Case-insensitive suffix match: cameras write ``.MP4`` and
+                    # Path.glob("*.mp4") is case-sensitive on macOS and Linux.
+                    for f in sorted(source_dir.iterdir()):
+                        if (
+                            f.suffix.lower() in VIDEO_SUFFIXES
+                            and f.is_file()
+                            and not f.name.startswith(".")
+                            and f.name not in seen
+                        ):
+                            video_registry[f.name] = f.resolve()
+                            videos.append(
+                                {
+                                    "name": f.name,
+                                    "size": f.stat().st_size,
+                                    "path": str(f.resolve()),
+                                }
+                            )
+                            seen.add(f.name)
                 self.send_bytes(200, json.dumps({"videos": videos}).encode(), "application/json")
                 return
 
@@ -435,16 +579,7 @@ def create_server(
                     video_registry[playable.name] = playable.resolve()
                     # Keep original name mapped to playable so /api/video?name=original works.
                     video_registry[video_name] = playable.resolve()
-                    body = {
-                        "name": playable.name,
-                        "original_name": video_name,
-                        "path": str(playable),
-                        "url": f"/api/video?name={playable.name}",
-                        "transcoded": bool(info.get("transcoded")),
-                        "codec_name": info.get("codec_name"),
-                        "codec_tag_string": info.get("codec_tag_string"),
-                        "suggestion": ffmpeg_suggestion(video_name),
-                    }
+                    body = playable_video_body(playable, video_name, info)
                     self.send_bytes(
                         200, json.dumps(body, allow_nan=False).encode(), "application/json"
                     )
@@ -471,68 +606,39 @@ def create_server(
                     return
 
                 file_size = target_video.stat().st_size
-                ext = target_video.suffix.lower()
-                mime = (
-                    "video/mp4"
-                    if ext in (".mp4", ".m4v")
-                    else "video/webm"
-                    if ext == ".webm"
-                    else "video/quicktime"
-                    if ext == ".mov"
-                    else "video/x-matroska"
-                    if ext == ".mkv"
-                    else "video/octet-stream"
-                )
-
-                range_header = self.headers.get("Range")
-                if range_header and range_header.startswith("bytes="):
-                    try:
-                        byte_range = range_header.split("=")[1].strip()
-                        parts = byte_range.split("-")
-                        start = int(parts[0]) if parts[0] else 0
-                        end = int(parts[1]) if len(parts) > 1 and parts[1] else file_size - 1
-                        end = min(end, file_size - 1)
-                        if start > end or start >= file_size:
-                            self.send_response(416)
-                            self.send_header("Content-Range", f"bytes */{file_size}")
-                            self.end_headers()
-                            return
-                        length = end - start + 1
-                        self.send_response(206)
-                        self.send_header("Content-Type", mime)
-                        self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-                        self.send_header("Content-Length", str(length))
-                        self.send_header("Accept-Ranges", "bytes")
-                        self.send_header("Cache-Control", "public, max-age=3600")
-                        self.end_headers()
-                        with open(target_video, "rb") as vf:
-                            vf.seek(start)
-                            chunk_size = 64 * 1024
-                            remaining = length
-                            while remaining > 0:
-                                chunk = vf.read(min(chunk_size, remaining))
-                                if not chunk:
-                                    break
-                                self.wfile.write(chunk)
-                                remaining -= len(chunk)
-                        return
-                    except (ConnectionResetError, BrokenPipeError):
-                        return
-
-                self.send_response(200)
+                mime = _VIDEO_MIME.get(target_video.suffix.lower(), "application/octet-stream")
+                byte_range = parse_byte_range(self.headers.get("Range"), file_size)
+                if byte_range == "unsatisfiable":
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if isinstance(byte_range, tuple):
+                    start, end = byte_range
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                else:
+                    start, end = 0, file_size - 1
+                    self.send_response(200)
+                length = end - start + 1
                 self.send_header("Content-Type", mime)
-                self.send_header("Content-Length", str(file_size))
+                self.send_header("Content-Length", str(max(length, 0)))
                 self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Cache-Control", "public, max-age=3600")
+                # The name -> file mapping changes (re-encodes, exports); URLs
+                # carry ``&v=<mtime>`` and the browser must revalidate.
+                self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
                 try:
                     with open(target_video, "rb") as vf:
-                        chunk_size = 64 * 1024
-                        while True:
-                            chunk = vf.read(chunk_size)
+                        vf.seek(start)
+                        remaining = length
+                        while remaining > 0:
+                            chunk = vf.read(min(64 * 1024, remaining))
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
+                            remaining -= len(chunk)
                 except (ConnectionResetError, BrokenPipeError):
                     pass
                 return
@@ -620,6 +726,10 @@ def create_server(
                 "/api/analyze/dynamics",
                 "/api/transcode_upload",
                 "/api/pick_and_ensure_video",
+                "/api/export_superposition",
+                "/api/register_videos",
+                "/api/resample_trial",
+                "/api/analyze/marker_derivatives",
                 "/api/shutdown",
             ):
                 self.send_bytes(404, b"Not found", "text/plain")
@@ -657,16 +767,7 @@ def create_server(
                     video_registry[playable.name] = playable.resolve()
                     # Remap original name to playable so subsequent /api/video hits H.264.
                     video_registry[chosen.name] = playable.resolve()
-                    body = {
-                        "name": playable.name,
-                        "original_name": chosen.name,
-                        "path": str(playable),
-                        "url": f"/api/video?name={playable.name}",
-                        "transcoded": bool(info.get("transcoded")),
-                        "codec_name": info.get("codec_name"),
-                        "codec_tag_string": info.get("codec_tag_string"),
-                        "suggestion": ffmpeg_suggestion(chosen.name),
-                    }
+                    body = playable_video_body(playable, chosen.name, info)
                     self.send_bytes(
                         200, json.dumps(body, allow_nan=False).encode(), "application/json"
                     )
@@ -713,16 +814,7 @@ def create_server(
                     playable, info = ensure_browser_video(source)
                     video_registry[playable.name] = playable.resolve()
                     video_registry[original_name] = playable.resolve()
-                    body = {
-                        "name": playable.name,
-                        "original_name": original_name,
-                        "path": str(playable),
-                        "url": f"/api/video?name={playable.name}",
-                        "transcoded": bool(info.get("transcoded")),
-                        "codec_name": info.get("codec_name"),
-                        "codec_tag_string": info.get("codec_tag_string"),
-                        "suggestion": ffmpeg_suggestion(original_name),
-                    }
+                    body = playable_video_body(playable, original_name, info)
                     self.send_bytes(
                         200, json.dumps(body, allow_nan=False).encode(), "application/json"
                     )
@@ -848,6 +940,78 @@ def create_server(
                         with contextlib.suppress(OSError):
                             (source_dir / target_name).write_bytes(body)
                     self.send_bytes(200, body, "application/octet-stream")
+                    return
+                if req_path == "/api/analyze/marker_derivatives":
+                    body = marker_derivatives_payload(json.loads(self.rfile.read(length)))
+                    self.send_bytes(
+                        200, json.dumps(body, allow_nan=False).encode(), "application/json"
+                    )
+                    return
+                if req_path == "/api/resample_trial":
+                    body = resample_trial_payload(json.loads(self.rfile.read(length)))
+                    self.send_bytes(
+                        200, json.dumps(body, allow_nan=False).encode(), "application/json"
+                    )
+                    return
+                if req_path == "/api/export_superposition":
+                    body_in = json.loads(self.rfile.read(length))
+                    if not isinstance(body_in, dict):
+                        raise ValueError("superposition export expects a JSON object")
+                    a_video = resolve_video(str(body_in.get("a_name") or ""))
+                    b_video = resolve_video(str(body_in.get("b_name") or ""))
+                    if a_video is None or b_video is None:
+                        raise ValueError("both videos must be loaded in this session")
+                    spec = Superposition.from_json(body_in)
+
+                    def _size(key: str) -> tuple[int, int] | None:
+                        raw = body_in.get(key)
+                        if (
+                            isinstance(raw, list)
+                            and len(raw) == 2
+                            and all(isinstance(v, int | float) and v > 0 for v in raw)
+                        ):
+                            return int(raw[0]), int(raw[1])
+                        return None
+
+                    out = export_superposition(
+                        a_video,
+                        b_video,
+                        spec,
+                        default_output_path(a_video, b_video),
+                        a_size=_size("a_size"),
+                        b_size=_size("b_size"),
+                    )
+                    video_registry[out.name] = out.resolve()
+                    body = playable_video_body(out, out.name, probe_video(out))
+                    self.send_bytes(
+                        200, json.dumps(body, allow_nan=False).encode(), "application/json"
+                    )
+                    return
+                if req_path == "/api/register_videos":
+                    # .vaila reopen: re-attach reference videos by their saved host
+                    # paths. Only existing files with a video suffix are accepted.
+                    body_in = json.loads(self.rfile.read(length))
+                    raw_paths = body_in.get("paths") if isinstance(body_in, dict) else None
+                    if not isinstance(raw_paths, list):
+                        raise ValueError("register_videos expects {paths: [...]}")
+                    registered, missing = [], []
+                    for raw_path in raw_paths[:16]:
+                        candidate = Path(str(raw_path)).expanduser()
+                        if candidate.suffix.lower() in VIDEO_SUFFIXES and candidate.is_file():
+                            resolved = candidate.resolve()
+                            video_registry[resolved.name] = resolved
+                            registered.append(
+                                playable_video_body(resolved, resolved.name, probe_video(resolved))
+                            )
+                        else:
+                            missing.append(str(raw_path))
+                    self.send_bytes(
+                        200,
+                        json.dumps(
+                            {"videos": registered, "missing": missing}, allow_nan=False
+                        ).encode(),
+                        "application/json",
+                    )
                     return
                 if req_path == "/api/export/vaila":
                     project = json.loads(self.rfile.read(length))
@@ -1120,6 +1284,7 @@ def serve_viewer(
     source_path: Path | None = None,
     initial_project: VailaProject | None = None,
     initial_videos: list[Path] | None = None,
+    source_dir: Path | None = None,
 ) -> None:
     initial_project_payload = (
         {
@@ -1155,7 +1320,13 @@ def serve_viewer(
             else None
         ),
         initial_project=initial_project_payload,
-        source_dir=source_path.parent if source_path and source_path.is_file() else None,
+        source_dir=(
+            source_dir
+            if source_dir is not None
+            else source_path.parent
+            if source_path and source_path.is_file()
+            else None
+        ),
         initial_videos=initial_videos,
     )
     # Do not print the session token (URL hash) — it authorizes mutating APIs.

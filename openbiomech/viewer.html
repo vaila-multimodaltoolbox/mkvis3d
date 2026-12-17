@@ -491,6 +491,33 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
   border-color: var(--accent);
   font-weight: 600;
 }
+.video-tool-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 4px 10px;
+  background: var(--bg-panel-alt);
+  border-top: 1px solid var(--border-color);
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.video-tool-bar[hidden] { display: none; }
+.layer-sync-row { margin: 1px 0 6px 22px; font-size: 10px; color: var(--text-muted); }
+.layer-sync-line { display: flex; align-items: center; gap: 2px; margin-top: 2px; }
+.layer-sync-row input[type=number] { width: 44px; flex: none; padding: 1px 3px; font-size: 10px; border-radius: 3px; }
+.layer-sync-row button, .layer-sync-tools button { flex: none; padding: 1px 4px; font-size: 10px; border-radius: 3px; }
+.layer-sync-row .layer-sync-label { width: 24px; flex: none; }
+.layer-sync-readout { color: var(--text-bright); }
+.layer-sync-line .layer-sync-push { margin-left: auto; }
+.layer-sync-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 6px; font-size: 11px; }
+.layer-sync-tools select { width: auto; padding: 1px 4px; font-size: 11px; border-radius: 3px; }
+.layer-sync-tools label { margin: 0; display: inline-flex; align-items: center; gap: 3px; }
+.video-tool-bar label { display: inline-flex; align-items: center; gap: 4px; }
+.video-tool-bar select { font-size: 11px; padding: 1px 4px; max-width: 160px; }
+.video-tool-group { display: inline-flex; align-items: center; gap: 3px; }
+.video-tool-value { font-family: monospace; color: var(--accent); font-weight: 600; min-width: 28px; text-align: center; }
 .window-pane.floating-pane {
   position: fixed !important;
   z-index: 1000 !important;
@@ -1373,8 +1400,22 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
         <span id="layer-count-badge" style="font-size: 10px; color: var(--accent);">0 layers</span>
       </div>
       <div id="layers-list" role="list" aria-label="Loaded layers"></div>
+      <div class="layer-sync-tools">
+        <button id="btn-layers-align-starts" type="button" title="Shift every other layer so its In frame starts with the active layer's In frame">⇤ Align starts</button>
+        <label for="layer-resample-kind">⇄ fps</label>
+        <select id="layer-resample-kind" aria-label="Resampling method">
+          <option value="linear">linear</option>
+          <option value="cubic">cubic</option>
+        </select>
+        <label title="Low-pass before downsampling (Butterworth at 0.9 x the new Nyquist)">
+          <input id="layer-resample-aa" type="checkbox" checked> anti-alias
+        </label>
+      </div>
       <p style="font-size: 11px; color: var(--text-muted); margin-top: 6px;">
         ● = active layer (editing, plots, exports). Others are time-synced overlays.
+        <b>sync</b> shifts a layer in its own frames (+ shows later frames); <b>In/Out</b> hide it outside a window
+        (the active layer's In/Out limit playback); <b>⇄ fps</b> resamples a layer to the active trial's rate
+        (markers only; gaps stay gaps).
       </p>
     </section>
 
@@ -1784,7 +1825,20 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
               <option value="active-x">Active Marker · X Position</option>
               <option value="active-y">Active Marker · Y Position</option>
               <option value="active-z">Active Marker · Z Position (Height)</option>
-              <option value="active-speed">Active Marker · 3D Velocity / Speed</option>
+              <optgroup label="Velocity (m/s)">
+                <option value="active-vel-xyz">Active Marker · Velocity X, Y, Z</option>
+                <option value="active-vel-3d">Active Marker · Velocity 3D (speed)</option>
+                <option value="active-vel-xy">Active Marker · Velocity 2D · XY plane</option>
+                <option value="active-vel-xz">Active Marker · Velocity 2D · XZ plane</option>
+                <option value="active-vel-yz">Active Marker · Velocity 2D · YZ plane</option>
+              </optgroup>
+              <optgroup label="Acceleration (m/s²)">
+                <option value="active-acc-xyz">Active Marker · Acceleration X, Y, Z</option>
+                <option value="active-acc-3d">Active Marker · Acceleration 3D</option>
+                <option value="active-acc-xy">Active Marker · Acceleration 2D · XY plane</option>
+                <option value="active-acc-xz">Active Marker · Acceleration 2D · XZ plane</option>
+                <option value="active-acc-yz">Active Marker · Acceleration 2D · YZ plane</option>
+              </optgroup>
             </select>
             <div id="plot1-curve-toggles" class="curve-toggle-group" style="display: none;">
               <button type="button" class="btn-curve-chip active chip-x" id="btn-plot1-chip-x" title="Toggle X axis curve">X</button>
@@ -1797,6 +1851,11 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
               <span>📐</span><span>Kinematics</span>
             </button>
             <span id="plot1-gap-badge" class="gap-badge ok" style="display: none;" title="Trajectory gaps in active marker">✓ 100%</span>
+            <select id="plot1-deriv-method" class="pane-select-tool" style="display: none;" title="Derivative method: central differences of the samples (no smoothing) or GCV smoothing spline (local server)">
+              <option value="central">Central diff</option>
+              <option value="spline">Spline (GCV)</option>
+            </select>
+            <button type="button" class="btn-pane-tool" id="btn-export-plot1-derivs" style="display: none;" title="Export position, velocity and acceleration of the active marker (components, 3D and XY/XZ/YZ) to CSV">📊 Derivs CSV</button>
             <span id="plot1-readout" class="plot-readout">—</span>
             <div id="plot1-interp-tools" class="interp-tools-group" style="display: none; align-items: center; gap: 4px;">
               <select id="plot1-interp-method" class="pane-select-tool" title="Interpolation Algorithm (Visual3D / Cubic Spline)">
@@ -1827,7 +1886,20 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
               <option value="active-x">Active Marker · X Position</option>
               <option value="active-y">Active Marker · Y Position</option>
               <option value="active-xyz">Active Markers X, Y, Z</option>
-              <option value="active-speed">Active Marker · 3D Velocity / Speed</option>
+              <optgroup label="Velocity (m/s)">
+                <option value="active-vel-xyz">Active Marker · Velocity X, Y, Z</option>
+                <option value="active-vel-3d">Active Marker · Velocity 3D (speed)</option>
+                <option value="active-vel-xy">Active Marker · Velocity 2D · XY plane</option>
+                <option value="active-vel-xz">Active Marker · Velocity 2D · XZ plane</option>
+                <option value="active-vel-yz">Active Marker · Velocity 2D · YZ plane</option>
+              </optgroup>
+              <optgroup label="Acceleration (m/s²)">
+                <option value="active-acc-xyz">Active Marker · Acceleration X, Y, Z</option>
+                <option value="active-acc-3d">Active Marker · Acceleration 3D</option>
+                <option value="active-acc-xy">Active Marker · Acceleration 2D · XY plane</option>
+                <option value="active-acc-xz">Active Marker · Acceleration 2D · XZ plane</option>
+                <option value="active-acc-yz">Active Marker · Acceleration 2D · YZ plane</option>
+              </optgroup>
               <option value="distance">Distance (Marker A to B)</option>
               <option value="angle-dot-product">Angle (Dot Product °)</option>
             </select>
@@ -1839,6 +1911,11 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
           </div>
           <div class="pane-tools">
             <span id="plot2-gap-badge" class="gap-badge ok" style="display: none;" title="Trajectory gaps in active marker">✓ 100%</span>
+            <select id="plot2-deriv-method" class="pane-select-tool" style="display: none;" title="Derivative method: central differences of the samples (no smoothing) or GCV smoothing spline (local server)">
+              <option value="central">Central diff</option>
+              <option value="spline">Spline (GCV)</option>
+            </select>
+            <button type="button" class="btn-pane-tool" id="btn-export-plot2-derivs" style="display: none;" title="Export position, velocity and acceleration of the active marker (components, 3D and XY/XZ/YZ) to CSV">📊 Derivs CSV</button>
             <span id="plot2-readout" class="plot-readout">—</span>
             <div id="plot2-interp-tools" class="interp-tools-group" style="display: none; align-items: center; gap: 4px;">
               <select id="plot2-interp-method" class="pane-select-tool" title="Interpolation Algorithm (Visual3D / Cubic Spline)">
@@ -1899,6 +1976,9 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
             <select id="video-camera-select" style="font-size: 11px; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border-color); background: var(--bg-panel); color: var(--text-color); cursor: pointer; max-width: 170px;" title="Switch camera view" hidden></select>
           </div>
           <div class="pane-tools" style="display: flex; align-items: center; gap: 4px;">
+            <button id="btn-video-super" class="btn-pane-tool" style="font-size: 11px; padding: 2px 8px; width: auto;" title="Superposition: overlay a second video (B) on this one (A) — opacity, difference / screen / wipe blend, alignment, per-video sync, PNG and MP4 export">◐ A+B</button>
+            <button id="btn-video-dlt" class="btn-pane-tool" style="font-size: 11px; padding: 2px 8px; width: auto;" title="Project markers and skeleton onto video A with a DLT3D calibration (.dlt3d)">⌖ DLT3D</button>
+            <input type="file" id="dlt-file-input" accept=".dlt3d,.dlt2d,.csv,.txt" hidden>
             <button id="btn-add-video" class="btn-pane-tool" style="font-size: 11px; padding: 2px 8px; width: auto;" title="Load another camera angle or reference video">＋ Add Video</button>
             <button class="btn-pane-tool btn-float" data-pane="panel-video" title="Floating Window (Draggable / Resizable)">↗</button>
             <button class="btn-pane-tool btn-popout" data-pane="panel-video" title="Pop Out Reference Video to New Window (Multi-Monitor)">⧉</button>
@@ -1916,7 +1996,49 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
           </div>
           <div style="flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; background: #000; overflow: hidden;">
             <video id="ref-video" style="width: 100%; height: 100%; object-fit: contain; background: #000; cursor: pointer;" muted playsinline title="Click to play / pause"></video>
+            <!-- Superposition layer B: decoded here, drawn by #video-overlay-canvas. -->
+            <video id="ref-video-b" style="position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none;" muted playsinline preload="auto" aria-hidden="true" hidden></video>
+            <!-- A+B composite, DLT3D projection and alignment picks (video A pixel space). -->
+            <canvas id="video-overlay-canvas" style="position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;" hidden></canvas>
+            <div id="video-super-hint" hidden style="position: absolute; top: 8px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,0.72); color: #fff; font-size: 11px; padding: 4px 10px; border-radius: 6px; pointer-events: none;"></div>
             <div id="video-overlay-play" style="position: absolute; pointer-events: none; opacity: 0; transition: opacity 0.2s ease; background: rgba(0,0,0,0.6); border-radius: 50%; width: 52px; height: 52px; display: flex; align-items: center; justify-content: center; font-size: 22px; color: #fff;">▶</div>
+          </div>
+          <!-- Superposition (A + B) controls -->
+          <div id="video-super-bar" class="video-tool-bar" hidden>
+            <label title="Video B, drawn over video A (the same file may be chosen twice)">B <select id="super-b-select"></select></label>
+            <label title="Opacity of B">α <input type="range" id="super-opacity" min="0" max="100" value="50" style="width: 70px;"><span id="super-opacity-val">50%</span></label>
+            <select id="super-blend" title="How B is combined with A">
+              <option value="normal">Normal</option>
+              <option value="difference">Difference</option>
+              <option value="screen">Screen</option>
+              <option value="wipe">Wipe</option>
+            </select>
+            <input type="range" id="super-wipe" min="0" max="100" value="50" style="width: 70px;" title="Wipe position: A on the left, B on the right" hidden>
+            <span class="video-tool-group" title="Shift B in its own frames (B time = A time + offset / B fps)">B sync
+              <button type="button" id="super-off-m10" class="btn-pane-tool">−10</button>
+              <button type="button" id="super-off-m1" class="btn-pane-tool">−1</button>
+              <span id="super-offset-val" class="video-tool-value">0 f</span>
+              <button type="button" id="super-off-p1" class="btn-pane-tool">+1</button>
+              <button type="button" id="super-off-p10" class="btn-pane-tool">+10</button>
+            </span>
+            <button type="button" id="super-show-b" class="btn-pane-tool active" title="Show / hide B (X)">B 👁</button>
+            <button type="button" id="super-flip" class="btn-pane-tool" title="Mirror B horizontally (compare left vs right side)">⇋ Flip</button>
+            <button type="button" id="super-adjust" class="btn-pane-tool" title="Move B: drag to move, Shift+drag to rotate, wheel to scale">✥ Move</button>
+            <button type="button" id="super-align" class="btn-pane-tool" title="Align B to A by clicking the same two landmarks on A, then on B">⌖ 2-pt</button>
+            <button type="button" id="super-reset" class="btn-pane-tool" title="Reset B position, scale, rotation and mirror">Reset</button>
+            <button type="button" id="super-swap" class="btn-pane-tool" title="Swap A and B">⇄ Swap</button>
+            <button type="button" id="super-snapshot" class="btn-pane-tool" title="Save the current composite frame as PNG">PNG</button>
+            <button type="button" id="super-export" class="btn-pane-tool" title="Render the whole superposition to an H.264 MP4 beside video A (GUI session)">⬇ MP4</button>
+          </div>
+          <!-- DLT3D projection controls -->
+          <div id="video-dlt-bar" class="video-tool-bar" hidden>
+            <span id="dlt-name" class="video-tool-value" style="max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"></span>
+            <label><input type="checkbox" id="dlt-show-markers" checked> markers</label>
+            <label><input type="checkbox" id="dlt-show-bones" checked> skeleton</label>
+            <label><input type="checkbox" id="dlt-show-labels"> labels</label>
+            <label title="Units of the DLT calibration volume (trial coordinates are metres)">units <select id="dlt-units"><option value="1">m</option><option value="1000">mm</option><option value="100">cm</option></select></label>
+            <span id="dlt-status" class="video-tool-value"></span>
+            <button type="button" id="dlt-close" class="btn-pane-tool" title="Remove the DLT projection">✕</button>
           </div>
           <!-- Video Sync & Offset Bar -->
           <div id="video-control-bar" style="height: 32px; background: var(--bg-panel-alt); border-top: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; padding: 0 10px; font-size: 11px; color: var(--text-muted); flex-shrink: 0;">
@@ -2916,6 +3038,7 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
               <br>• <strong>Quick Save C3D:</strong> Quickly saves to <code>&lt;stem&gt;_edited.c3d</code>.
               <br>• <strong>Sample Trials Submenu:</strong> Built-in demonstration files and the soccer field reference (kiki49) expand inline under <code>File ▾ 📁 Sample Trials ▸</code>.
               <br>• <strong>Open multiple files:</strong> <code>File ▾ Open File...</code> accepts several C3D/CSV/.3d at once — first becomes the active trial, the rest are layers.
+              <br>• <strong>Synchronize layers:</strong> in the sidebar <em>Layers</em> panel, <strong>sync</strong> shifts a layer in its own frames (positive shows later frames; layers at different rates are matched by time), <strong>In / Out</strong> (<code>⇤</code>/<code>⇥</code> take the frame shown now) hide an overlay outside a window and limit playback for the active trial without cutting data, <strong>⇤ Align starts</strong> lines up every In frame with the active one, and <strong>⇄ fps</strong> resamples a layer to the active trial's rate (linear or cubic, optional anti-alias; gaps stay gaps; markers only). Offsets and In/Out are saved in the .vaila project.
             </li>
             <li><strong>CSV (.csv):</strong> Universal tabular format containing frame index, time (s), and 3D coordinate columns (<code>X</code>, <code>Y</code>, <code>Z</code>) per marker.</li>
             <li><strong>Raw 3D (.3d):</strong> ASCII and binary 3D trajectory data formats.</li>
@@ -2959,7 +3082,7 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
             <li><strong>Component Isolation:</strong> View combined 3D trajectory or isolate single axes ($X$ only, $Y$ only, or $Z$ only) to inspect anatomical movement planes independently.</li>
             <li><strong>Missing Frame Visualization:</strong> Occluded marker frames ($\text{NaN}$) appear as distinct shaded vertical bands directly across the timeline curve.</li>
             <li><strong>1-Click Gap Interpolation:</strong> Click directly on the marker timeline curve to fill gaps with shape-preserving PCHIP or linear interpolation. Non-destructive backup allows clicking <strong>↩ Revert</strong> at any time.</li>
-            <li><strong>Derivatives:</strong> Automatically computes 1st derivative (velocity, $\text{m/s}$) and 2nd derivative (acceleration, $\text{m/s}^2$).</li>
+            <li><strong>Derivatives:</strong> Plot 1 / Plot 2 show the active marker's velocity ($\text{m/s}$) and acceleration ($\text{m/s}^2$) as X, Y, Z components, 3D magnitude, and 2D magnitudes in the XY, XZ and YZ planes. <em>Central diff</em> (default) or <em>Spline (GCV)</em>; gaps are never bridged. <strong>CSV</strong> exports the plotted curves and <strong>📊 Derivs CSV</strong> exports position, velocity and acceleration of the marker.</li>
             <li><strong>Analog Channels:</strong> Plots raw force plate signals ($Fx, Fy, Fz, Mx, My, Mz$) and synchronized electromyography (EMG).</li>
             <li><strong>Kinematic Euler Angles:</strong> Send live joint angles ($\alpha, \beta, \gamma$) from segment bases directly to plot timelines.</li>
           </ul>
@@ -3221,6 +3344,8 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
           <h2>12. Video Synchronization & Multi-Window Desktop</h2>
           <ul>
             <li><strong>Video Sync:</strong> Load synchronized reference video (.mp4, .webm) and adjust frame delay offset to align high-speed video frames with 3D marker cloud trajectories.</li>
+            <li><strong>Superposition (◐ A+B):</strong> Draw a second video (B) over the reference video (A) — the same file may be used twice, e.g. two trials or two techniques. Set B's <em>opacity</em> and blend mode: <em>Normal</em>, <em>Difference</em> (identical pixels turn black, so misalignment and timing differences stand out), <em>Screen</em>, or <em>Wipe</em> (A on the left of a movable line, B on the right). <strong>B sync</strong> shifts B in its own frames (B time = A time + offset / B fps, B fps from ffprobe), so videos with different frame rates line up on a common event. <strong>✥ Move</strong> aligns B by hand (drag, <span class="key-cap">Shift</span>+drag to rotate, wheel to scale); <strong>⌖ 2-pt</strong> aligns it from two landmarks clicked on A and then on B; <strong>⇋ Flip</strong> mirrors B to compare left and right sides; <strong>⇄ Swap</strong> exchanges A and B; <span class="key-cap">X</span> shows or hides B. <strong>PNG</strong> saves the current composite; <strong>⬇ MP4</strong> renders the whole superposition frame-exactly with ffmpeg to <code>*_superposed.mp4</code> beside A, which then opens as a single video. The superposition is saved in the .vaila project.</li>
+            <li><strong>DLT3D projection (⌖ DLT3D):</strong> Load a vailá <code>.dlt3d</code> calibration (11 parameters; one row, or one row per video frame) of camera A to draw the markers, skeleton and labels of the current frame over the video, as in Vicon and Theia overlays. Coordinates are the file's, before any lab reference-system change or filter; choose the calibration units (m / mm / cm). A <code>.dlt2d</code> only maps the floor plane (Z = 0).</li>
             <li><strong>Multi-Window Floating Panes:</strong> Drag header bars to reposition 3D Viewport, Plots, Table, or Video panes anywhere on screen.</li>
             <li><strong>Multi-Monitor Popout (⧉):</strong> Detach any pane to an independent OS window across multiple physical displays.</li>
             <li><strong>Session State:</strong> Save entire layout and configuration via <strong>File ▾ Save Complete Project (.vaila)</strong>.</li>
@@ -3264,6 +3389,7 @@ button[aria-pressed="true"]:hover { background: var(--accent-hover); }
             </thead>
             <tbody>
               <tr><td><span class="key-cap">Space</span></td><td>Play / Pause motion playback</td></tr>
+              <tr><td><span class="key-cap">X</span></td><td>Show / hide video B in superposition (◐ A+B)</td></tr>
               <tr><td><span class="key-cap">←</span> / <span class="key-cap">→</span></td><td>Step 1 frame backward / forward</td></tr>
               <tr><td><span class="key-cap">Home</span> / <span class="key-cap">End</span></td><td>Jump to first frame / last frame</td></tr>
               <tr><td><span class="key-cap">Left Drag</span></td><td>Orbit 3D camera view</td></tr>

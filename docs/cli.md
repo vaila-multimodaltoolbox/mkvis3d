@@ -67,11 +67,24 @@ in the default browser. Supports C3D/CSV/.3d upload, complete `.vaila`
 project save/reopen, playback, processing, distance and orientation analysis,
 inverse dynamics, force-platform/GRF overlays, and data export.
 
+Reference video: load one or more videos (`--video`, *File > Load Reference
+Video*, or videos beside the motion file). In the video pane:
+
+- **◐ A+B** overlays video B on video A (B may be the same file): opacity,
+  Normal / Difference / Screen / Wipe blending, B sync offset in B's own
+  frames, move / rotate / scale / mirror, 2-point alignment, swap, PNG
+  snapshot, and **⬇ MP4** export (`*_superposed.mp4`, frame-exact via ffmpeg).
+- **⌖ DLT3D** loads a vailá `.dlt3d` camera calibration and projects the
+  markers and skeleton onto the video (`.dlt2d` maps the floor plane only).
+
+Superposition and reference-video state are saved in `.vaila` projects.
+
 ```bash
 uv run mkvis3d gui                       # empty viewer, pick a file in the browser
 uv run mkvis3d gui data/trial.c3d        # load a file immediately
 uv run mkvis3d gui work.vaila            # restore trial, edits and analyses
 uv run mkvis3d gui --port 8765 --no-browser
+uv run mkvis3d gui trial.c3d --video cam1.mp4 --video cam2.mp4
 ```
 
 | Argument | Description |
@@ -79,6 +92,7 @@ uv run mkvis3d gui --port 8765 --no-browser
 | `path` | Optional motion file or `.vaila` project to load immediately |
 | `--port` | Local port (`0` = choose a free port) |
 | `--no-browser` | Print the URL instead of launching a browser |
+| `--video` | Reference video to load (repeatable) |
 
 ## `blender`
 

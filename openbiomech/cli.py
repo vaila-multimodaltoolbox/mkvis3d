@@ -67,6 +67,8 @@ def _cmd_gui(args: argparse.Namespace) -> int:
         name=name,
         source_path=args.path if initial_project is None else None,
         initial_project=initial_project,
+        # Companion videos of a reopened project live beside the .vaila file.
+        source_dir=args.path.resolve().parent if initial_project is not None else None,
         **kwargs,
     )
     return 0
@@ -296,7 +298,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_view.set_defaults(func=_cmd_view)
 
     p_gui = sub.add_parser(
-        "gui", help="open the local visual interface for C3D/CSV/.3d or .vaila projects"
+        "gui",
+        help="open the local viewer for C3D/CSV/.3d or .vaila projects "
+        "(reference video, A+B superposition, DLT3D overlay)",
     )
     p_gui.add_argument(
         "path",
@@ -314,7 +318,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         type=Path,
         default=[],
-        help="path to reference video file (can be repeated for multiple camera views)",
+        help="reference video to load (repeat for several camera views); the video pane's "
+        "A+B button superposes a second one, and ⌖ DLT3D projects markers onto it",
     )
     p_gui.set_defaults(func=_cmd_gui)
 
